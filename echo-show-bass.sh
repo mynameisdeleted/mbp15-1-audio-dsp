@@ -13,9 +13,11 @@ PID_FILE="$STATE_DIR/pipewire.pid"
 LOG_FILE="$STATE_DIR/pipewire.log"
 STATE_FILE="$STATE_DIR/state.env"
 PREV_SINK_FILE="$STATE_DIR/prev_sink"
+PREV_PROFILE_FILE="$STATE_DIR/prev_card_profile"
 
 DEFAULT_FALLBACK_TARGET="bluez_output.7C_D5_66_36_ED_F4.1"
 DEFAULT_LAPTOP_SINK="audio_effect.t2-151-speakers"
+DEFAULT_JACK_ALSA_PATH="hw:Audio,2"
 
 usage() {
     cat <<'EOF'
@@ -29,20 +31,24 @@ Usage:
 
 Options (for on/start):
   --mode <crossover|spillover>   Routing topology (default: crossover)
-  --hp <Hz>                      Echo Show high-pass floor in Hz (default: 60.0)
+  --hp <Hz>                      Sub high-pass floor in Hz (default: 60.0 BT, 25.0 --jack)
   --lp <Hz>                      Crossover / low-pass ceiling in Hz (default: 150.0)
-  --gain <dB>                    Echo Show acoustic gain trim in dB (default: 0.0)
+  --gain <dB>                    Subwoofer acoustic gain trim in dB (default: 0.0)
   --delay <ms>                   Extra sync delay on laptop branch in ms (default: 0.0)
-  --invert                       Invert Echo Show polarity
+  --invert                       Invert subwoofer polarity
   --synth                        Enable Bankstown sub-bass harmonic synth (25 Hz -> hp)
   --threshold <dB>               Spillover compressor threshold in dB (default: -16.0)
-  --target <node.name>           Override Echo Show sink node.name
+  --jack                         Output bass over headphone jack (hw:Audio,2) + laptop speakers
+  --jack-device <alsa_path>      Override ALSA PCM path for --jack (default: hw:Audio,2)
+  --target <node.name>           Override Bluetooth subwoofer sink node.name
   --laptop <node.name>           Override laptop sink node.name (default: audio_effect.t2-151-speakers)
   --dry-run                      Generate & validate config without starting PipeWire
   -h, --help                     Show this help message
 
 Examples:
   ./echo-show-bass.sh
+  ./echo-show-bass.sh on --jack --lp 120 --gain 2.0
+  ./echo-show-bass.sh on --jack --mode spillover --threshold -16 --lp 150
   ./echo-show-bass.sh on --mode crossover --hp 60 --lp 150 --gain 3.0 --delay 45
   ./echo-show-bass.sh on --mode spillover --threshold -18 --synth --gain 2.5
   ./echo-show-bass.sh gain 4.5
@@ -121,6 +127,66 @@ get_default_sink_name() {
     printf '%s' "$id"
 }
 
+find_t2_card_id() {
+    pw-dump 2>/dev/null | jq -r '
+        first(
+            .[]
+            | select(.type == "PipeWire:Interface:Device"
+                     and (.info.props["api.alsa.card.name"] == "Apple T2 Audio"
+                          or .info.props["device.description"] == "Apple Audio Device"))
+            | .id
+        ) // empty
+    '
+}
+
+get_card_profile_index() {
+    local card_id="$1"
+    pw-dump 2>/dev/null | jq -r --argjson cid "$card_id" '
+        first(.[] | select(.id == $cid) | .info.params.Profile[0].index) // empty
+    '
+}
+
+find_speaker_profile_index() {
+    local card_id="$1"
+    pw-dump 2>/dev/null | jq -r --argjson cid "$card_id" '
+        first(
+            .[]
+            | select(.id == $cid)
+            | .info.params.EnumProfile // []
+            | (
+                (map(select(.name == "HiFi (Mic, Speaker)")) | .[0].index)
+                // (map(select((.name // "" | contains("Speaker")) and ((.name // "" | contains("Headphones")) | not))) | .[0].index)
+              )
+        ) // empty
+    '
+}
+
+destroy_jack_node() {
+    if have pw-dump && have jq && have pw-cli; then
+        local jack_id
+        jack_id="$(find_node_id "jack_sub_hw")"
+        if [[ -n "$jack_id" ]]; then
+            pw-cli destroy "$jack_id" >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
+restore_card_profile() {
+    if [[ -f "$PREV_PROFILE_FILE" ]]; then
+        local saved card_id prev_idx
+        saved="$(cat "$PREV_PROFILE_FILE" 2>/dev/null || true)"
+        card_id="${saved%%:*}"
+        prev_idx="${saved#*:}"
+        if [[ -z "$card_id" ]] && have pw-dump && have jq; then
+            card_id="$(find_t2_card_id)"
+        fi
+        if [[ -n "$card_id" && -n "$prev_idx" ]] && have wpctl; then
+            wpctl set-profile "$card_id" "$prev_idx" >/dev/null 2>&1 || true
+        fi
+        rm -f "$PREV_PROFILE_FILE"
+    fi
+}
+
 save_state() {
     cat >"$STATE_FILE" <<EOF
 MODE=$(printf '%q' "$MODE")
@@ -132,6 +198,8 @@ MAX_DELAY_MS=$(printf '%q' "${MAX_DELAY_MS:-10000}")
 POLARITY=$(printf '%q' "$POLARITY")
 SYNTH=$(printf '%q' "$SYNTH")
 THRESHOLD_DB=$(printf '%q' "$THRESHOLD_DB")
+JACK=$(printf '%q' "${JACK:-0}")
+JACK_ALSA_PATH=$(printf '%q' "${JACK_ALSA_PATH:-$DEFAULT_JACK_ALSA_PATH}")
 ECHO_SINK=$(printf '%q' "$ECHO_SINK")
 LAPTOP_SINK=$(printf '%q' "$LAPTOP_SINK")
 EOF
@@ -413,8 +481,17 @@ EOF
         sub_inputs='[ "lpfL1:In" "lpfR1:In" ]'
     fi
 
+    local sub_desc master_desc
+    if [[ "${JACK:-0}" -eq 1 ]]; then
+        sub_desc="Headphone Jack Sub ($HP_HZ-$LP_HZ Hz)"
+        master_desc="MBP + Jack Sub 2.1"
+    else
+        sub_desc="Echo Show Bass ($HP_HZ-$LP_HZ Hz)"
+        master_desc="MBP + Echo Show 2.1"
+    fi
+
     cat >"$CONF_FILE" <<EOF
-# Auto-generated by echo-show-bass.sh — mode=$MODE hp=$HP_HZ lp=$LP_HZ synth=$SYNTH
+# Auto-generated by echo-show-bass.sh — mode=$MODE hp=$HP_HZ lp=$LP_HZ synth=$SYNTH jack=${JACK:-0}
 context.properties = {
     log.level = 2
 }
@@ -462,11 +539,11 @@ $top_links
         }
     }
 
-    # 2) Echo Show branch -> $ECHO_SINK
+    # 2) Subwoofer branch -> $ECHO_SINK
     { name = libpipewire-module-filter-chain
         args = {
-            node.description = "Echo Show Bass ($HP_HZ-$LP_HZ Hz)"
-            media.name       = "Echo Show Bass ($HP_HZ-$LP_HZ Hz)"
+            node.description = "$sub_desc"
+            media.name       = "$sub_desc"
             filter.graph = {
                 nodes = [
 $sub_nodes
@@ -497,7 +574,7 @@ $sub_links
         args = {
             combine.mode               = sink
             node.name                  = "mbp_echo_21"
-            node.description           = "MBP + Echo Show 2.1"
+            node.description           = "$master_desc"
             combine.latency-compensate = true
             combine.props = {
                 audio.position = [ FL FR ]
@@ -535,14 +612,6 @@ stop_pipeline() {
         fi
     fi
 
-    if have wpctl && have pw-dump && have jq; then
-        local restore_id
-        restore_id="$(find_node_id "$restore_sink")"
-        if [[ -n "$restore_id" ]]; then
-            wpctl set-default "$restore_id" >/dev/null 2>&1 || true
-        fi
-    fi
-
     if [[ -f "$PID_FILE" ]]; then
         local pid
         pid="$(cat "$PID_FILE" 2>/dev/null || true)"
@@ -556,13 +625,28 @@ stop_pipeline() {
             if kill -0 "$pid" 2>/dev/null; then
                 kill -9 "$pid" 2>/dev/null || true
             fi
-            echo "Stopped Echo Show 2.1 pipeline (PID $pid)."
+            echo "Stopped 2.1 subwoofer pipeline (PID $pid)."
         else
             echo "Pipeline was not running (stale PID file cleaned)."
         fi
         rm -f "$PID_FILE"
     else
-        echo "Echo Show 2.1 pipeline is not running."
+        echo "2.1 subwoofer pipeline is not running."
+    fi
+
+    destroy_jack_node
+
+    if [[ -f "$PREV_PROFILE_FILE" ]]; then
+        restore_card_profile
+        sleep 0.4
+    fi
+
+    if have wpctl && have pw-dump && have jq; then
+        local restore_id
+        restore_id="$(find_node_id "$restore_sink")"
+        if [[ -n "$restore_id" ]]; then
+            wpctl set-default "$restore_id" >/dev/null 2>&1 || true
+        fi
     fi
 
     if [[ -n "${restore_sink:-}" ]]; then
@@ -573,12 +657,15 @@ stop_pipeline() {
 cmd_on() {
     MODE="crossover"
     HP_HZ="60.0"
+    HP_SET="0"
     LP_HZ="150.0"
     GAIN_DB="0.0"
     DELAY_MS="0.0"
     POLARITY="1"
     SYNTH="0"
     THRESHOLD_DB="-16.0"
+    JACK="0"
+    JACK_ALSA_PATH="$DEFAULT_JACK_ALSA_PATH"
     ECHO_SINK=""
     LAPTOP_SINK="$DEFAULT_LAPTOP_SINK"
     DRY_RUN="0"
@@ -590,7 +677,7 @@ cmd_on() {
                 MODE="$2"; shift 2 ;;
             --hp)
                 [[ $# -ge 2 ]] || die "--hp requires a value"
-                HP_HZ="$2"; shift 2 ;;
+                HP_HZ="$2"; HP_SET="1"; shift 2 ;;
             --lp)
                 [[ $# -ge 2 ]] || die "--lp requires a value"
                 LP_HZ="$2"; shift 2 ;;
@@ -607,6 +694,11 @@ cmd_on() {
             --threshold)
                 [[ $# -ge 2 ]] || die "--threshold requires a value"
                 THRESHOLD_DB="$2"; shift 2 ;;
+            --jack)
+                JACK="1"; shift ;;
+            --jack-device)
+                [[ $# -ge 2 ]] || die "--jack-device requires a value"
+                JACK="1"; JACK_ALSA_PATH="$2"; shift 2 ;;
             --target)
                 [[ $# -ge 2 ]] || die "--target requires a value"
                 ECHO_SINK="$2"; shift 2 ;;
@@ -621,6 +713,10 @@ cmd_on() {
                 die "Unknown option: $1 (try --help)" ;;
         esac
     done
+
+    if [[ "$JACK" -eq 1 && "$HP_SET" -eq 0 ]]; then
+        HP_HZ="25.0"
+    fi
 
     case "$MODE" in
         crossover|spillover) ;;
@@ -637,19 +733,8 @@ print(max(10000, int(math.ceil(d + 1000))))
 ' "$DELAY_MS")" || die "Invalid --delay '$DELAY_MS' (must be >= 0 ms)"
     mkdir -p "$STATE_DIR"
 
-    if [[ -z "$ECHO_SINK" ]]; then
-        if have pw-dump && have jq; then
-            ECHO_SINK="$(detect_echo_show_sink || true)"
-        fi
-        if [[ -z "$ECHO_SINK" ]]; then
-            if [[ "$DRY_RUN" -eq 1 ]]; then
-                ECHO_SINK="$DEFAULT_FALLBACK_TARGET"
-            else
-                die "Could not find an Echo Show Audio/Sink in PipeWire (is it connected via Bluetooth?). Pass --target <node.name> to override."
-            fi
-        fi
-    fi
-
+    # Capture current default sink & volume before any card-profile switch
+    local cur_default="" vol_line="" saved_vol="" is_muted=0
     if [[ "$DRY_RUN" -eq 0 ]]; then
         have pipewire || die "pipewire binary not found"
         have pw-dump  || die "pw-dump is required"
@@ -657,16 +742,123 @@ print(max(10000, int(math.ceil(d + 1000))))
         have wpctl    || die "wpctl is required"
         have pw-cli   || die "pw-cli is required"
 
+        cur_default="$(get_default_sink_name)"
+        if [[ -n "$cur_default" && "$cur_default" != "mbp_echo_21" ]]; then
+            printf '%s\n' "$cur_default" >"$PREV_SINK_FILE"
+        elif [[ ! -f "$PREV_SINK_FILE" ]]; then
+            printf '%s\n' "$LAPTOP_SINK" >"$PREV_SINK_FILE"
+        fi
+
+        vol_line="$(wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null || true)"
+        if [[ -n "$vol_line" ]]; then
+            saved_vol="$(awk '{print $2}' <<<"$vol_line")"
+            if grep -qi "MUTED" <<<"$vol_line"; then
+                is_muted=1
+            fi
+        fi
+    fi
+
+    if [[ "$JACK" -eq 1 ]]; then
+        if [[ "$DRY_RUN" -eq 1 ]]; then
+            ECHO_SINK="jack_sub_hw"
+        else
+            local card_id cur_prof speaker_prof laptop_id i hp_id jack_id jack_state
+            card_id="$(find_t2_card_id)"
+            [[ -n "$card_id" ]] || die "Apple T2 Audio card not found in PipeWire"
+
+            if [[ ! -f "$PREV_PROFILE_FILE" ]]; then
+                cur_prof="$(get_card_profile_index "$card_id")"
+                if [[ -n "$cur_prof" ]]; then
+                    printf '%s:%s\n' "$card_id" "$cur_prof" >"$PREV_PROFILE_FILE"
+                fi
+            fi
+
+            laptop_id="$(find_node_id "$LAPTOP_SINK")"
+            if [[ -z "$laptop_id" ]]; then
+                speaker_prof="$(find_speaker_profile_index "$card_id")"
+                [[ -n "$speaker_prof" ]] || {
+                    restore_card_profile
+                    die "Could not find Speaker profile for Apple T2 Audio card ($card_id)"
+                }
+                wpctl set-profile "$card_id" "$speaker_prof" >/dev/null 2>&1 || {
+                    restore_card_profile
+                    die "Failed to switch Apple T2 Audio card ($card_id) to Speaker profile ($speaker_prof)"
+                }
+
+                for ((i = 0; i < 50; i++)); do
+                    laptop_id="$(find_node_id "$LAPTOP_SINK")"
+                    hp_id="$(find_node_id "alsa_output.pci-0000_02_00.3.HiFi__Headphones__sink")"
+                    if [[ -n "$laptop_id" && -z "$hp_id" ]]; then
+                        if [[ ! -r /proc/asound/card0/pcm2p/info ]] || grep -q "subdevices_avail: 1" /proc/asound/card0/pcm2p/info 2>/dev/null; then
+                            break
+                        fi
+                    fi
+                    sleep 0.1
+                done
+
+                laptop_id="$(find_node_id "$LAPTOP_SINK")"
+                if [[ -z "$laptop_id" ]]; then
+                    restore_card_profile
+                    die "Timed out waiting for laptop sink '$LAPTOP_SINK' after switching to Speaker profile"
+                fi
+            fi
+
+            destroy_jack_node
+            pw-cli create-node adapter "{ factory.name = api.alsa.pcm.sink node.name = jack_sub_hw node.description = \"Headphone Jack Sub ($JACK_ALSA_PATH)\" media.class = \"Audio/Sink\" api.alsa.path = \"$JACK_ALSA_PATH\" audio.channels = 2 audio.position = \"[ FL FR ]\" audio.rate = 48000 node.pause-on-idle = false object.linger = true }" >/dev/null
+
+            jack_id=""
+            for ((i = 0; i < 30; i++)); do
+                jack_id="$(find_node_id "jack_sub_hw")"
+                if [[ -n "$jack_id" ]]; then
+                    break
+                fi
+                sleep 0.1
+            done
+            jack_state="$(find_node_state "jack_sub_hw")"
+            if [[ -z "$jack_id" || "$jack_state" == "error" ]]; then
+                destroy_jack_node
+                restore_card_profile
+                die "Failed to initialize headphone-jack ALSA sink 'jack_sub_hw' on $JACK_ALSA_PATH (state=${jack_state:-missing})"
+            fi
+
+            ECHO_SINK="jack_sub_hw"
+        fi
+    else
+        if [[ "$DRY_RUN" -eq 0 ]]; then
+            destroy_jack_node
+        fi
+
+        if [[ -z "$ECHO_SINK" ]]; then
+            if have pw-dump && have jq; then
+                ECHO_SINK="$(detect_echo_show_sink || true)"
+            fi
+            if [[ -z "$ECHO_SINK" ]]; then
+                if [[ "$DRY_RUN" -eq 1 ]]; then
+                    ECHO_SINK="$DEFAULT_FALLBACK_TARGET"
+                else
+                    die "Could not find an Echo Show Audio/Sink in PipeWire (is it connected via Bluetooth?). Pass --target <node.name> or --jack."
+                fi
+            fi
+        fi
+    fi
+
+    if [[ "$DRY_RUN" -eq 0 ]]; then
         local laptop_id echo_id
         laptop_id="$(find_node_id "$LAPTOP_SINK")"
         [[ -n "$laptop_id" ]] || die "Laptop sink '$LAPTOP_SINK' not found in PipeWire"
         echo_id="$(find_node_id "$ECHO_SINK")"
-        [[ -n "$echo_id" ]] || die "Echo Show sink '$ECHO_SINK' not found in PipeWire"
+        [[ -n "$echo_id" ]] || die "Subwoofer sink '$ECHO_SINK' not found in PipeWire"
     fi
 
     generate_config
     if have spa-json-dump; then
-        spa-json-dump "$CONF_FILE" >/dev/null || die "Generated PipeWire config failed spa-json-dump validation: $CONF_FILE"
+        spa-json-dump "$CONF_FILE" >/dev/null || {
+            if [[ "$DRY_RUN" -eq 0 && "$JACK" -eq 1 ]]; then
+                destroy_jack_node
+                restore_card_profile
+            fi
+            die "Generated PipeWire config failed spa-json-dump validation: $CONF_FILE"
+        }
     fi
 
     if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -678,27 +870,12 @@ print(max(10000, int(math.ceil(d + 1000))))
         echo "  Delay:      $DELAY_MS ms"
         echo "  Threshold:  $THRESHOLD_DB dB"
         echo "  Laptop:     $LAPTOP_SINK"
-        echo "  Echo Show:  $ECHO_SINK"
-        return 0
-    fi
-
-    # Capture current default sink only if not already on mbp_echo_21
-    local cur_default
-    cur_default="$(get_default_sink_name)"
-    if [[ -n "$cur_default" && "$cur_default" != "mbp_echo_21" ]]; then
-        printf '%s\n' "$cur_default" >"$PREV_SINK_FILE"
-    elif [[ ! -f "$PREV_SINK_FILE" ]]; then
-        printf '%s\n' "$LAPTOP_SINK" >"$PREV_SINK_FILE"
-    fi
-
-    # Capture current master volume & mute state before switching sinks
-    local vol_line saved_vol="" is_muted=0
-    vol_line="$(wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null || true)"
-    if [[ -n "$vol_line" ]]; then
-        saved_vol="$(awk '{print $2}' <<<"$vol_line")"
-        if grep -qi "MUTED" <<<"$vol_line"; then
-            is_muted=1
+        if [[ "$JACK" -eq 1 ]]; then
+            echo "  Output:     jack ($JACK_ALSA_PATH -> $ECHO_SINK)"
+        else
+            echo "  Output:     bluetooth ($ECHO_SINK)"
         fi
+        return 0
     fi
 
     if is_running; then
@@ -721,6 +898,10 @@ print(max(10000, int(math.ceil(d + 1000))))
             rm -f "$PID_FILE"
             echo "PipeWire client exited unexpectedly. Log ($LOG_FILE):" >&2
             cat "$LOG_FILE" >&2 || true
+            if [[ "$JACK" -eq 1 ]]; then
+                destroy_jack_node
+                restore_card_profile
+            fi
             exit 1
         fi
         master_id="$(find_node_id "mbp_echo_21")"
@@ -730,7 +911,15 @@ print(max(10000, int(math.ceil(d + 1000))))
         sleep 0.1
     done
 
-    [[ -n "$master_id" ]] || die "Timed out waiting for mbp_echo_21 sink to appear (see $LOG_FILE)"
+    if [[ -z "$master_id" ]]; then
+        kill "$new_pid" 2>/dev/null || true
+        rm -f "$PID_FILE"
+        if [[ "$JACK" -eq 1 ]]; then
+            destroy_jack_node
+            restore_card_profile
+        fi
+        die "Timed out waiting for mbp_echo_21 sink to appear (see $LOG_FILE)"
+    fi
 
     local top_node_id sub_node_id top_state sub_state
     top_node_id="$(find_node_id "mbp_top_echo")"
@@ -742,6 +931,10 @@ print(max(10000, int(math.ceil(d + 1000))))
         cat "$LOG_FILE" >&2 || true
         kill "$new_pid" 2>/dev/null || true
         rm -f "$PID_FILE"
+        if [[ "$JACK" -eq 1 ]]; then
+            destroy_jack_node
+            restore_card_profile
+        fi
         exit 1
     fi
 
@@ -765,11 +958,15 @@ print(max(10000, int(math.ceil(d + 1000))))
     fi
     wpctl set-default "$master_id" >/dev/null 2>&1 || die "Failed to set default sink to mbp_echo_21 ($master_id)"
 
-    echo "Echo Show 2.1 active (PID $new_pid, default sink ID $master_id: mbp_echo_21)"
+    echo "2.1 subwoofer active (PID $new_pid, default sink ID $master_id: mbp_echo_21)"
     echo "  Mode:       $MODE | Band: $HP_HZ-$LP_HZ Hz | Synth: $SYNTH"
     echo "  Gain:       $GAIN_DB dB (polarity=$POLARITY) | Laptop delay: $DELAY_MS ms"
     echo "  Laptop:     $LAPTOP_SINK"
-    echo "  Echo Show:  $ECHO_SINK"
+    if [[ "$JACK" -eq 1 ]]; then
+        echo "  Output:     jack ($JACK_ALSA_PATH -> $ECHO_SINK)"
+    else
+        echo "  Output:     bluetooth ($ECHO_SINK)"
+    fi
 }
 
 cmd_status() {
@@ -787,16 +984,25 @@ cmd_status() {
         echo "  Delay:      $DELAY_MS ms"
         echo "  Threshold:  $THRESHOLD_DB dB"
         echo "  Laptop:     $LAPTOP_SINK"
-        echo "  Echo Show:  $ECHO_SINK"
+        if [[ "${JACK:-0}" -eq 1 ]]; then
+            echo "  Output:     jack (${JACK_ALSA_PATH:-$DEFAULT_JACK_ALSA_PATH})"
+        else
+            echo "  Output:     bluetooth ($ECHO_SINK)"
+        fi
     fi
 
     if have pw-dump && have jq; then
-        local m_id t_id s_id def_sink
+        local m_id t_id s_id j_id def_sink
         m_id="$(find_node_id "mbp_echo_21")"
         t_id="$(find_node_id "mbp_top_echo")"
         s_id="$(find_node_id "echo_show_sub")"
+        j_id="$(find_node_id "jack_sub_hw")"
         def_sink="$(get_default_sink_name)"
-        echo "  Nodes:      mbp_echo_21=${m_id:-none} mbp_top_echo=${t_id:-none} echo_show_sub=${s_id:-none}"
+        if [[ -n "$j_id" ]]; then
+            echo "  Nodes:      mbp_echo_21=${m_id:-none} mbp_top_echo=${t_id:-none} echo_show_sub=${s_id:-none} jack_sub_hw=${j_id}"
+        else
+            echo "  Nodes:      mbp_echo_21=${m_id:-none} mbp_top_echo=${t_id:-none} echo_show_sub=${s_id:-none}"
+        fi
         echo "  Default:    ${def_sink:-unknown}"
     fi
 }
