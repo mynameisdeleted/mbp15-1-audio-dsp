@@ -40,6 +40,8 @@ Options (for on/start):
   --threshold <dB>               Spillover compressor threshold in dB (default: -16.0)
   --jack                         Output bass over headphone jack (hw:Audio,2) + laptop speakers
   --jack-device <alsa_path>      Override ALSA PCM path for --jack (default: hw:Audio,2)
+  --mono                         Mix both subwoofer channels to a 50/50 L+R mono sum (default for BT)
+  --stereo                       Keep L/R stereo channels on subwoofer output (default for --jack)
   --target <node.name>           Override Bluetooth subwoofer sink node.name
   --laptop <node.name>           Override laptop sink node.name (default: audio_effect.t2-151-speakers)
   --dry-run                      Generate & validate config without starting PipeWire
@@ -48,6 +50,7 @@ Options (for on/start):
 Examples:
   ./echo-show-bass.sh
   ./echo-show-bass.sh on --jack --lp 120 --gain 2.0
+  ./echo-show-bass.sh on --jack --mono --lp 120 --gain 2.0
   ./echo-show-bass.sh on --jack --mode spillover --threshold -16 --lp 150
   ./echo-show-bass.sh on --mode crossover --hp 60 --lp 150 --gain 3.0 --delay 45
   ./echo-show-bass.sh on --mode spillover --threshold -18 --synth --gain 2.5
@@ -199,6 +202,7 @@ POLARITY=$(printf '%q' "$POLARITY")
 SYNTH=$(printf '%q' "$SYNTH")
 THRESHOLD_DB=$(printf '%q' "$THRESHOLD_DB")
 JACK=$(printf '%q' "${JACK:-0}")
+MONO=$(printf '%q' "${MONO:-1}")
 JACK_ALSA_PATH=$(printf '%q' "${JACK_ALSA_PATH:-$DEFAULT_JACK_ALSA_PATH}")
 ECHO_SINK=$(printf '%q' "$ECHO_SINK")
 LAPTOP_SINK=$(printf '%q' "$LAPTOP_SINK")
@@ -299,8 +303,8 @@ EOF
 
     local sub_tail_nodes sub_tail_links
     sub_tail_nodes=$(cat <<EOF
-                    { type = builtin label = mixer name = sub_gain control = { "Gain 1" = $gain_signed } }
-                    { type = builtin label = copy  name = sub_split }
+                    { type = builtin label = mixer name = sub_gainL control = { "Gain 1" = $gain_signed } }
+                    { type = builtin label = mixer name = sub_gainR control = { "Gain 1" = $gain_signed } }
                     {
                         type   = lv2
                         plugin = "http://plugin.org.uk/swh-plugins/fastLookaheadLimiter"
@@ -310,16 +314,27 @@ EOF
 EOF
 )
     sub_tail_links=$(cat <<'EOF'
-                    { output = "sub_gain:Out"  input = "sub_split:In" }
-                    { output = "sub_split:Out" input = "sub_lim:in_1" }
-                    { output = "sub_split:Out" input = "sub_lim:in_2" }
+                    { output = "sub_gainL:Out" input = "sub_lim:in_1" }
+                    { output = "sub_gainR:Out" input = "sub_lim:in_2" }
 EOF
 )
     sub_outputs='[ "sub_lim:out_1" "sub_lim:out_2" ]'
 
     local synth_nodes="" synth_links=""
-    if [[ "$SYNTH" -eq 1 ]]; then
-        synth_nodes=$(cat <<EOF
+    if [[ "${MONO:-1}" -eq 1 ]]; then
+        sub_tail_nodes=$(cat <<EOF
+                    { type = builtin label = copy  name = sub_split }
+$sub_tail_nodes
+EOF
+)
+        sub_tail_links=$(cat <<EOF
+                    { output = "sub_split:Out" input = "sub_gainL:In 1" }
+                    { output = "sub_split:Out" input = "sub_gainR:In 1" }
+$sub_tail_links
+EOF
+)
+        if [[ "$SYNTH" -eq 1 ]]; then
+            synth_nodes=$(cat <<EOF
                     { type = builtin label = bq_lowpass name = synth_lp1 control = { "Freq" = $hp_f "Q" = 0.707100 } }
                     { type = builtin label = bq_lowpass name = synth_lp2 control = { "Freq" = $hp_f "Q" = 0.707100 } }
                     { type = builtin label = copy       name = synth_dup }
@@ -338,7 +353,7 @@ EOF
                     { type = builtin label = mixer      name = sub_recombine control = { "Gain 1" = 1.000000 "Gain 2" = 1.000000 } }
 EOF
 )
-        synth_links=$(cat <<'EOF'
+            synth_links=$(cat <<'EOF'
                     { output = "synth_lp1:Out"    input = "synth_lp2:In" }
                     { output = "synth_lp2:Out"    input = "synth_dup:In" }
                     { output = "synth_dup:Out"    input = "echo_synth:in_l" }
@@ -346,14 +361,14 @@ EOF
                     { output = "echo_synth:out_l" input = "synth_clean1:In" }
                     { output = "synth_clean1:Out" input = "synth_clean2:In" }
                     { output = "synth_clean2:Out" input = "sub_recombine:In 2" }
-                    { output = "sub_recombine:Out" input = "sub_gain:In 1" }
+                    { output = "sub_recombine:Out" input = "sub_split:In" }
 EOF
 )
-    fi
+        fi
 
-    if [[ "$MODE" == "crossover" ]]; then
-        if [[ "$SYNTH" -eq 0 ]]; then
-            sub_nodes=$(cat <<EOF
+        if [[ "$MODE" == "crossover" ]]; then
+            if [[ "$SYNTH" -eq 0 ]]; then
+                sub_nodes=$(cat <<EOF
                     { type = builtin label = mixer       name = mono_sum control = { "Gain 1" = 0.500000 "Gain 2" = 0.500000 } }
                     { type = builtin label = bq_highpass name = sub_hp1  control = { "Freq" = $hp_f "Q" = 0.707100 } }
                     { type = builtin label = bq_highpass name = sub_hp2  control = { "Freq" = $hp_f "Q" = 0.707100 } }
@@ -362,17 +377,17 @@ EOF
 $sub_tail_nodes
 EOF
 )
-            sub_links=$(cat <<EOF
+                sub_links=$(cat <<EOF
                     { output = "mono_sum:Out" input = "sub_hp1:In" }
                     { output = "sub_hp1:Out"  input = "sub_hp2:In" }
                     { output = "sub_hp2:Out"  input = "sub_lp1:In" }
                     { output = "sub_lp1:Out"  input = "sub_lp2:In" }
-                    { output = "sub_lp2:Out"  input = "sub_gain:In 1" }
+                    { output = "sub_lp2:Out"  input = "sub_split:In" }
 $sub_tail_links
 EOF
 )
-        else
-            sub_nodes=$(cat <<EOF
+            else
+                sub_nodes=$(cat <<EOF
                     { type = builtin label = mixer       name = mono_sum control = { "Gain 1" = 0.500000 "Gain 2" = 0.500000 } }
                     { type = builtin label = copy        name = sub_src }
                     { type = builtin label = bq_highpass name = sub_hp1  control = { "Freq" = $hp_f "Q" = 0.707100 } }
@@ -383,7 +398,7 @@ $synth_nodes
 $sub_tail_nodes
 EOF
 )
-            sub_links=$(cat <<EOF
+                sub_links=$(cat <<EOF
                     { output = "mono_sum:Out" input = "sub_src:In" }
                     { output = "sub_src:Out"  input = "sub_hp1:In" }
                     { output = "sub_hp1:Out"  input = "sub_hp2:In" }
@@ -395,11 +410,11 @@ $synth_links
 $sub_tail_links
 EOF
 )
-        fi
-        sub_inputs='[ "mono_sum:In 1" "mono_sum:In 2" ]'
-    else
-        local spill_sub_base_nodes spill_sub_base_links
-        spill_sub_base_nodes=$(cat <<EOF
+            fi
+            sub_inputs='[ "mono_sum:In 1" "mono_sum:In 2" ]'
+        else
+            local spill_sub_base_nodes spill_sub_base_links
+            spill_sub_base_nodes=$(cat <<EOF
                     { type = builtin label = bq_lowpass  name = lpfL1 control = { "Freq" = $lp_f "Q" = 0.707100 } }
                     { type = builtin label = bq_lowpass  name = lpfL2 control = { "Freq" = $lp_f "Q" = 0.707100 } }
                     { type = builtin label = bq_lowpass  name = lpfR1 control = { "Freq" = $lp_f "Q" = 0.707100 } }
@@ -428,7 +443,7 @@ EOF
                     { type = builtin label = bq_lowpass  name = sub_lp2  control = { "Freq" = $lp_f "Q" = 0.707100 } }
 EOF
 )
-        spill_sub_base_links=$(cat <<'EOF'
+            spill_sub_base_links=$(cat <<'EOF'
                     { output = "lpfL1:Out"        input = "lpfL2:In" }
                     { output = "lpfR1:Out"        input = "lpfR2:In" }
                     { output = "lpfL2:Out"        input = "loL:In" }
@@ -447,27 +462,27 @@ EOF
                     { output = "sub_lp1:Out"      input = "sub_lp2:In" }
 EOF
 )
-        if [[ "$SYNTH" -eq 0 ]]; then
-            sub_nodes=$(cat <<EOF
+            if [[ "$SYNTH" -eq 0 ]]; then
+                sub_nodes=$(cat <<EOF
 $spill_sub_base_nodes
 $sub_tail_nodes
 EOF
 )
-            sub_links=$(cat <<EOF
+                sub_links=$(cat <<EOF
 $spill_sub_base_links
-                    { output = "sub_lp2:Out" input = "sub_gain:In 1" }
+                    { output = "sub_lp2:Out" input = "sub_split:In" }
 $sub_tail_links
 EOF
 )
-        else
-            sub_nodes=$(cat <<EOF
+            else
+                sub_nodes=$(cat <<EOF
 $spill_sub_base_nodes
                     { type = builtin label = mixer name = synth_in_mix control = { "Gain 1" = 0.500000 "Gain 2" = 0.500000 } }
 $synth_nodes
 $sub_tail_nodes
 EOF
 )
-            sub_links=$(cat <<EOF
+                sub_links=$(cat <<EOF
 $spill_sub_base_links
                     { output = "sub_lp2:Out"      input = "sub_recombine:In 1" }
                     { output = "loL:Out"          input = "synth_in_mix:In 1" }
@@ -477,8 +492,201 @@ $synth_links
 $sub_tail_links
 EOF
 )
+            fi
+            sub_inputs='[ "lpfL1:In" "lpfR1:In" ]'
         fi
-        sub_inputs='[ "lpfL1:In" "lpfR1:In" ]'
+    else
+        if [[ "$SYNTH" -eq 1 ]]; then
+            synth_nodes=$(cat <<EOF
+                    { type = builtin label = bq_lowpass name = synth_lpL1 control = { "Freq" = $hp_f "Q" = 0.707100 } }
+                    { type = builtin label = bq_lowpass name = synth_lpL2 control = { "Freq" = $hp_f "Q" = 0.707100 } }
+                    { type = builtin label = bq_lowpass name = synth_lpR1 control = { "Freq" = $hp_f "Q" = 0.707100 } }
+                    { type = builtin label = bq_lowpass name = synth_lpR2 control = { "Freq" = $hp_f "Q" = 0.707100 } }
+                    {
+                        type   = lv2
+                        plugin = "https://chadmed.au/bankstown"
+                        name   = echo_synth
+                        control = {
+                            "bypass" = 0 "amt" = 0.500000 "floor" = $synth_floor
+                            "ceil" = $hp_f "final_hp" = $hp_f
+                            "sat_second" = 1.000000 "sat_third" = 0.600000 "blend" = 0.650000
+                        }
+                    }
+                    { type = builtin label = bq_lowpass name = synth_cleanL1 control = { "Freq" = 180.000000 "Q" = 0.707100 } }
+                    { type = builtin label = bq_lowpass name = synth_cleanL2 control = { "Freq" = 180.000000 "Q" = 0.707100 } }
+                    { type = builtin label = bq_lowpass name = synth_cleanR1 control = { "Freq" = 180.000000 "Q" = 0.707100 } }
+                    { type = builtin label = bq_lowpass name = synth_cleanR2 control = { "Freq" = 180.000000 "Q" = 0.707100 } }
+                    { type = builtin label = mixer      name = sub_recombineL control = { "Gain 1" = 1.000000 "Gain 2" = 1.000000 } }
+                    { type = builtin label = mixer      name = sub_recombineR control = { "Gain 1" = 1.000000 "Gain 2" = 1.000000 } }
+EOF
+)
+            synth_links=$(cat <<'EOF'
+                    { output = "synth_lpL1:Out"     input = "synth_lpL2:In" }
+                    { output = "synth_lpL2:Out"     input = "echo_synth:in_l" }
+                    { output = "synth_lpR1:Out"     input = "synth_lpR2:In" }
+                    { output = "synth_lpR2:Out"     input = "echo_synth:in_r" }
+                    { output = "echo_synth:out_l"   input = "synth_cleanL1:In" }
+                    { output = "synth_cleanL1:Out"  input = "synth_cleanL2:In" }
+                    { output = "synth_cleanL2:Out"  input = "sub_recombineL:In 2" }
+                    { output = "echo_synth:out_r"   input = "synth_cleanR1:In" }
+                    { output = "synth_cleanR1:Out"  input = "synth_cleanR2:In" }
+                    { output = "synth_cleanR2:Out"  input = "sub_recombineR:In 2" }
+                    { output = "sub_recombineL:Out" input = "sub_gainL:In 1" }
+                    { output = "sub_recombineR:Out" input = "sub_gainR:In 1" }
+EOF
+)
+        fi
+
+        if [[ "$MODE" == "crossover" ]]; then
+            if [[ "$SYNTH" -eq 0 ]]; then
+                sub_nodes=$(cat <<EOF
+                    { type = builtin label = bq_highpass name = sub_hpL1 control = { "Freq" = $hp_f "Q" = 0.707100 } }
+                    { type = builtin label = bq_highpass name = sub_hpL2 control = { "Freq" = $hp_f "Q" = 0.707100 } }
+                    { type = builtin label = bq_highpass name = sub_hpR1 control = { "Freq" = $hp_f "Q" = 0.707100 } }
+                    { type = builtin label = bq_highpass name = sub_hpR2 control = { "Freq" = $hp_f "Q" = 0.707100 } }
+                    { type = builtin label = bq_lowpass  name = sub_lpL1 control = { "Freq" = $lp_f "Q" = 0.707100 } }
+                    { type = builtin label = bq_lowpass  name = sub_lpL2 control = { "Freq" = $lp_f "Q" = 0.707100 } }
+                    { type = builtin label = bq_lowpass  name = sub_lpR1 control = { "Freq" = $lp_f "Q" = 0.707100 } }
+                    { type = builtin label = bq_lowpass  name = sub_lpR2 control = { "Freq" = $lp_f "Q" = 0.707100 } }
+$sub_tail_nodes
+EOF
+)
+                sub_links=$(cat <<EOF
+                    { output = "sub_hpL1:Out" input = "sub_hpL2:In" }
+                    { output = "sub_hpL2:Out" input = "sub_lpL1:In" }
+                    { output = "sub_lpL1:Out" input = "sub_lpL2:In" }
+                    { output = "sub_lpL2:Out" input = "sub_gainL:In 1" }
+                    { output = "sub_hpR1:Out" input = "sub_hpR2:In" }
+                    { output = "sub_hpR2:Out" input = "sub_lpR1:In" }
+                    { output = "sub_lpR1:Out" input = "sub_lpR2:In" }
+                    { output = "sub_lpR2:Out" input = "sub_gainR:In 1" }
+$sub_tail_links
+EOF
+)
+                sub_inputs='[ "sub_hpL1:In" "sub_hpR1:In" ]'
+            else
+                sub_nodes=$(cat <<EOF
+                    { type = builtin label = copy        name = sub_srcL }
+                    { type = builtin label = copy        name = sub_srcR }
+                    { type = builtin label = bq_highpass name = sub_hpL1 control = { "Freq" = $hp_f "Q" = 0.707100 } }
+                    { type = builtin label = bq_highpass name = sub_hpL2 control = { "Freq" = $hp_f "Q" = 0.707100 } }
+                    { type = builtin label = bq_highpass name = sub_hpR1 control = { "Freq" = $hp_f "Q" = 0.707100 } }
+                    { type = builtin label = bq_highpass name = sub_hpR2 control = { "Freq" = $hp_f "Q" = 0.707100 } }
+                    { type = builtin label = bq_lowpass  name = sub_lpL1 control = { "Freq" = $lp_f "Q" = 0.707100 } }
+                    { type = builtin label = bq_lowpass  name = sub_lpL2 control = { "Freq" = $lp_f "Q" = 0.707100 } }
+                    { type = builtin label = bq_lowpass  name = sub_lpR1 control = { "Freq" = $lp_f "Q" = 0.707100 } }
+                    { type = builtin label = bq_lowpass  name = sub_lpR2 control = { "Freq" = $lp_f "Q" = 0.707100 } }
+$synth_nodes
+$sub_tail_nodes
+EOF
+)
+                sub_links=$(cat <<EOF
+                    { output = "sub_srcL:Out" input = "sub_hpL1:In" }
+                    { output = "sub_hpL1:Out" input = "sub_hpL2:In" }
+                    { output = "sub_hpL2:Out" input = "sub_lpL1:In" }
+                    { output = "sub_lpL1:Out" input = "sub_lpL2:In" }
+                    { output = "sub_lpL2:Out" input = "sub_recombineL:In 1" }
+                    { output = "sub_srcL:Out" input = "synth_lpL1:In" }
+                    { output = "sub_srcR:Out" input = "sub_hpR1:In" }
+                    { output = "sub_hpR1:Out" input = "sub_hpR2:In" }
+                    { output = "sub_hpR2:Out" input = "sub_lpR1:In" }
+                    { output = "sub_lpR1:Out" input = "sub_lpR2:In" }
+                    { output = "sub_lpR2:Out" input = "sub_recombineR:In 1" }
+                    { output = "sub_srcR:Out" input = "synth_lpR1:In" }
+$synth_links
+$sub_tail_links
+EOF
+)
+                sub_inputs='[ "sub_srcL:In" "sub_srcR:In" ]'
+            fi
+        else
+            local spill_sub_base_nodes spill_sub_base_links
+            spill_sub_base_nodes=$(cat <<EOF
+                    { type = builtin label = bq_lowpass  name = lpfL1 control = { "Freq" = $lp_f "Q" = 0.707100 } }
+                    { type = builtin label = bq_lowpass  name = lpfL2 control = { "Freq" = $lp_f "Q" = 0.707100 } }
+                    { type = builtin label = bq_lowpass  name = lpfR1 control = { "Freq" = $lp_f "Q" = 0.707100 } }
+                    { type = builtin label = bq_lowpass  name = lpfR2 control = { "Freq" = $lp_f "Q" = 0.707100 } }
+                    { type = builtin label = copy        name = loL }
+                    { type = builtin label = copy        name = loR }
+                    {
+                        type   = lv2
+                        plugin = "http://lsp-plug.in/plugins/lv2/compressor_stereo"
+                        name   = spill_comp
+                        control = {
+                            "enabled" = 1 "g_in" = 1.000000 "g_out" = 1.000000
+                            "ssplit" = 0 "sct" = 0 "scm" = 1 "sla" = 0.000000
+                            "shpm" = 2 "shpf" = $hp_f "cm" = 0
+                            "al" = $thr_lin "at" = 10.000000 "rt" = 100.000000
+                            "cr" = 20.000000 "kn" = 0.350000 "mk" = 1.000000
+                            "cdr" = 0.000000 "cwt" = 1.000000 "cdw" = 100.000000
+                        }
+                    }
+                    { type = builtin label = mixer       name = diffL    control = { "Gain 1" = 1.000000 "Gain 2" = -1.000000 } }
+                    { type = builtin label = mixer       name = diffR    control = { "Gain 1" = 1.000000 "Gain 2" = -1.000000 } }
+                    { type = builtin label = bq_highpass name = sub_hpL1 control = { "Freq" = $hp_f "Q" = 0.707100 } }
+                    { type = builtin label = bq_highpass name = sub_hpL2 control = { "Freq" = $hp_f "Q" = 0.707100 } }
+                    { type = builtin label = bq_highpass name = sub_hpR1 control = { "Freq" = $hp_f "Q" = 0.707100 } }
+                    { type = builtin label = bq_highpass name = sub_hpR2 control = { "Freq" = $hp_f "Q" = 0.707100 } }
+                    { type = builtin label = bq_lowpass  name = sub_lpL1 control = { "Freq" = $lp_f "Q" = 0.707100 } }
+                    { type = builtin label = bq_lowpass  name = sub_lpL2 control = { "Freq" = $lp_f "Q" = 0.707100 } }
+                    { type = builtin label = bq_lowpass  name = sub_lpR1 control = { "Freq" = $lp_f "Q" = 0.707100 } }
+                    { type = builtin label = bq_lowpass  name = sub_lpR2 control = { "Freq" = $lp_f "Q" = 0.707100 } }
+EOF
+)
+            spill_sub_base_links=$(cat <<'EOF'
+                    { output = "lpfL1:Out"        input = "lpfL2:In" }
+                    { output = "lpfR1:Out"        input = "lpfR2:In" }
+                    { output = "lpfL2:Out"        input = "loL:In" }
+                    { output = "lpfR2:Out"        input = "loR:In" }
+                    { output = "loL:Out"          input = "spill_comp:in_l" }
+                    { output = "loR:Out"          input = "spill_comp:in_r" }
+                    { output = "loL:Out"          input = "diffL:In 1" }
+                    { output = "spill_comp:out_l" input = "diffL:In 2" }
+                    { output = "loR:Out"          input = "diffR:In 1" }
+                    { output = "spill_comp:out_r" input = "diffR:In 2" }
+                    { output = "diffL:Out"        input = "sub_hpL1:In" }
+                    { output = "sub_hpL1:Out"     input = "sub_hpL2:In" }
+                    { output = "sub_hpL2:Out"     input = "sub_lpL1:In" }
+                    { output = "sub_lpL1:Out"     input = "sub_lpL2:In" }
+                    { output = "diffR:Out"        input = "sub_hpR1:In" }
+                    { output = "sub_hpR1:Out"     input = "sub_hpR2:In" }
+                    { output = "sub_hpR2:Out"     input = "sub_lpR1:In" }
+                    { output = "sub_lpR1:Out"     input = "sub_lpR2:In" }
+EOF
+)
+            if [[ "$SYNTH" -eq 0 ]]; then
+                sub_nodes=$(cat <<EOF
+$spill_sub_base_nodes
+$sub_tail_nodes
+EOF
+)
+                sub_links=$(cat <<EOF
+$spill_sub_base_links
+                    { output = "sub_lpL2:Out" input = "sub_gainL:In 1" }
+                    { output = "sub_lpR2:Out" input = "sub_gainR:In 1" }
+$sub_tail_links
+EOF
+)
+            else
+                sub_nodes=$(cat <<EOF
+$spill_sub_base_nodes
+$synth_nodes
+$sub_tail_nodes
+EOF
+)
+                sub_links=$(cat <<EOF
+$spill_sub_base_links
+                    { output = "sub_lpL2:Out" input = "sub_recombineL:In 1" }
+                    { output = "sub_lpR2:Out" input = "sub_recombineR:In 1" }
+                    { output = "loL:Out"      input = "synth_lpL1:In" }
+                    { output = "loR:Out"      input = "synth_lpR1:In" }
+$synth_links
+$sub_tail_links
+EOF
+)
+            fi
+            sub_inputs='[ "lpfL1:In" "lpfR1:In" ]'
+        fi
     fi
 
     local sub_desc master_desc
@@ -491,7 +699,7 @@ EOF
     fi
 
     cat >"$CONF_FILE" <<EOF
-# Auto-generated by echo-show-bass.sh — mode=$MODE hp=$HP_HZ lp=$LP_HZ synth=$SYNTH jack=${JACK:-0}
+# Auto-generated by echo-show-bass.sh — mode=$MODE hp=$HP_HZ lp=$LP_HZ synth=$SYNTH jack=${JACK:-0} mono=${MONO:-1}
 context.properties = {
     log.level = 2
 }
@@ -665,6 +873,8 @@ cmd_on() {
     SYNTH="0"
     THRESHOLD_DB="-16.0"
     JACK="0"
+    MONO="1"
+    MONO_SET="0"
     JACK_ALSA_PATH="$DEFAULT_JACK_ALSA_PATH"
     ECHO_SINK=""
     LAPTOP_SINK="$DEFAULT_LAPTOP_SINK"
@@ -699,6 +909,10 @@ cmd_on() {
             --jack-device)
                 [[ $# -ge 2 ]] || die "--jack-device requires a value"
                 JACK="1"; JACK_ALSA_PATH="$2"; shift 2 ;;
+            --mono)
+                MONO="1"; MONO_SET="1"; shift ;;
+            --stereo)
+                MONO="0"; MONO_SET="1"; shift ;;
             --target)
                 [[ $# -ge 2 ]] || die "--target requires a value"
                 ECHO_SINK="$2"; shift 2 ;;
@@ -716,6 +930,13 @@ cmd_on() {
 
     if [[ "$JACK" -eq 1 && "$HP_SET" -eq 0 ]]; then
         HP_HZ="25.0"
+    fi
+    if [[ "$MONO_SET" -eq 0 ]]; then
+        if [[ "$JACK" -eq 1 ]]; then
+            MONO="0"
+        else
+            MONO="1"
+        fi
     fi
 
     case "$MODE" in
@@ -875,6 +1096,11 @@ print(max(10000, int(math.ceil(d + 1000))))
         else
             echo "  Output:     bluetooth ($ECHO_SINK)"
         fi
+        if [[ "$MONO" -eq 1 ]]; then
+            echo "  Channels:   mono (50/50 L+R)"
+        else
+            echo "  Channels:   stereo (L/R)"
+        fi
         return 0
     fi
 
@@ -967,6 +1193,11 @@ print(max(10000, int(math.ceil(d + 1000))))
     else
         echo "  Output:     bluetooth ($ECHO_SINK)"
     fi
+    if [[ "$MONO" -eq 1 ]]; then
+        echo "  Channels:   mono (50/50 L+R)"
+    else
+        echo "  Channels:   stereo (L/R)"
+    fi
 }
 
 cmd_status() {
@@ -988,6 +1219,11 @@ cmd_status() {
             echo "  Output:     jack (${JACK_ALSA_PATH:-$DEFAULT_JACK_ALSA_PATH})"
         else
             echo "  Output:     bluetooth ($ECHO_SINK)"
+        fi
+        if [[ "${MONO:-1}" -eq 1 ]]; then
+            echo "  Channels:   mono (50/50 L+R)"
+        else
+            echo "  Channels:   stereo (L/R)"
         fi
     fi
 
@@ -1018,7 +1254,7 @@ cmd_gain() {
     [[ -n "$sub_id" ]] || die "echo_show_sub node not found"
     signed_lin="$(signed_gain_lin "$GAIN_DB" "$POLARITY")"
 
-    pw-cli set-param "$sub_id" Props "{ params = [ \"sub_gain:Gain 1\" $signed_lin ] }" >/dev/null
+    pw-cli set-param "$sub_id" Props "{ params = [ \"sub_gainL:Gain 1\" $signed_lin \"sub_gainR:Gain 1\" $signed_lin ] }" >/dev/null
     save_state
     echo "Updated Echo Show gain to $GAIN_DB dB (linear=$signed_lin, polarity=$POLARITY)"
 }
@@ -1063,7 +1299,7 @@ cmd_polarity() {
     [[ -n "$sub_id" ]] || die "echo_show_sub node not found"
     signed_lin="$(signed_gain_lin "$GAIN_DB" "$POLARITY")"
 
-    pw-cli set-param "$sub_id" Props "{ params = [ \"sub_gain:Gain 1\" $signed_lin ] }" >/dev/null
+    pw-cli set-param "$sub_id" Props "{ params = [ \"sub_gainL:Gain 1\" $signed_lin \"sub_gainR:Gain 1\" $signed_lin ] }" >/dev/null
     save_state
     echo "Flipped Echo Show polarity to $POLARITY (gain=$GAIN_DB dB, linear=$signed_lin)"
 }
