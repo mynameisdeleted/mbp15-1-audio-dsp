@@ -135,6 +135,7 @@ if [ "$HOT" -eq 1 ]; then
         sleep 0.4
     else
         echo "warn: SIGHUP failed - restarting WirePlumber fallback"
+        systemctl --user reset-failed wireplumber 2>/dev/null || true
         systemctl --user restart wireplumber
         sleep 1.2
     fi
@@ -150,6 +151,7 @@ fi
 
 # --- full WirePlumber restart -----------------------------------------
 echo "Restarting WirePlumber"
+systemctl --user reset-failed wireplumber 2>/dev/null || true
 systemctl --user restart wireplumber
 sleep 1.2
 
