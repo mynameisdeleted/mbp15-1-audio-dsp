@@ -320,6 +320,7 @@ def generate_simple_graph_and_bake():
                 convolver_tasks[p]["sys_dst"] if p in convolver_tasks else os.path.join(sys_dir, "baked-" + os.path.basename(p))
                 for p in orig_filenames
             ]
+            node["config"]["latency"] = 0.005
 
         new_nodes.append(node)
 
@@ -335,24 +336,44 @@ def generate_simple_graph_and_bake():
         }
     })
 
-    # Re-wire links: filter out limiter, ell, elr & whp*
+    # Re-wire links: filter out limiter & whp*, and splice stereo `loudness` in place of ell/elr
+    remap_in = {"ell:in": "loudness:in_l", "elr:in": "loudness:in_r"}
+    remap_out = {"ell:out": "loudness:out_l", "elr:out": "loudness:out_r"}
     links = graph.get("filter.graph", {}).get("links", [])
     new_links = []
     for link in links:
         out_node = link.get("output", "")
         in_node = link.get("input", "")
-        if ("whp" in out_node or "whp" in in_node or 
-            "limiter:" in out_node or "limiter:" in in_node or
-            "ell:" in out_node or "ell:" in in_node or
-            "elr:" in out_node or "elr:" in in_node):
+        if ("whp" in out_node or "whp" in in_node or
+            "limiter:" in out_node or "limiter:" in in_node):
             continue
-        new_links.append(link)
+        new_links.append({
+            "output": remap_out.get(out_node, out_node),
+            "input": remap_in.get(in_node, in_node),
+        })
 
-    # Wire multiband_compressor -> loudness (stereo) -> copyL / copyR
-    new_links.append({"output": "multiband_compressor:out_l", "input": "loudness:in_l"})
-    new_links.append({"output": "multiband_compressor:out_r", "input": "loudness:in_r"})
-    new_links.append({"output": "loudness:out_l", "input": "copyL:In"})
-    new_links.append({"output": "loudness:out_r", "input": "copyR:In"})
+    # Verify the resulting filter graph is acyclic (a cycle crashes WirePlumber/PipeWire)
+    node_names = {n["name"] for n in new_nodes if "name" in n}
+    adj = {n: set() for n in node_names}
+    indeg = {n: 0 for n in node_names}
+    for link in new_links:
+        src = link["output"].split(":", 1)[0]
+        dst = link["input"].split(":", 1)[0]
+        if src in adj and dst in adj and dst not in adj[src]:
+            adj[src].add(dst)
+            indeg[dst] += 1
+    queue = [n for n, d in indeg.items() if d == 0]
+    visited = 0
+    while queue:
+        cur = queue.pop()
+        visited += 1
+        for nxt in adj[cur]:
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                queue.append(nxt)
+    if visited != len(node_names):
+        cyclic = sorted(n for n, d in indeg.items() if d > 0)
+        raise SystemExit(f"Error: cycle detected in generated filter graph nodes: {cyclic}")
 
     # Set graph inputs directly to user_eq (first node in processing chain)
     graph["filter.graph"]["inputs"] = [
