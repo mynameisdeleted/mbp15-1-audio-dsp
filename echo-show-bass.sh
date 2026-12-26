@@ -1273,7 +1273,11 @@ if not math.isfinite(db) or db < 0:
 
     echo "2.1 subwoofer active (PID $new_pid, default sink ID $master_id: mbp_echo_21)"
     echo "  Mode:       $MODE | Band: $HP_HZ-$LP_HZ Hz | Synth: $SYNTH"
-    echo "  Gain:       $GAIN_DB dB (polarity=$POLARITY) | Laptop delay: $DELAY_MS ms"
+    if [[ "$AUTO_SYNC" -eq 1 ]]; then
+        echo "  Gain:       $GAIN_DB dB (polarity=$POLARITY) | Delay: auto-sync managed"
+    else
+        echo "  Gain:       $GAIN_DB dB (polarity=$POLARITY) | Laptop delay: $DELAY_MS ms"
+    fi
     echo "  Offsets:    laptop=${LAPTOP_OFFSET_MS} ms | sub=${SUB_OFFSET_MS} ms (ProcessLatency)"
     if [[ "$AUTO_SYNC" -eq 1 ]]; then
         echo "  Auto-Sync:  loop (PID $(cat "$SYNC_PID_FILE" 2>/dev/null || echo '?'), interval=${SYNC_INTERVAL}s, deadband=${SYNC_DEADBAND_MS}ms)"
@@ -1291,6 +1295,8 @@ if not math.isfinite(db) or db < 0:
     else
         echo "  Channels:   stereo (L/R)"
     fi
+    echo ""
+    print_latency_once || true
 }
 
 cmd_status() {
@@ -1488,12 +1494,26 @@ def input_lat_ms(node, quantum, rate):
             return 0.5 * (lo + hi)
     return None
 
-def write_live(lap_raw, sub_raw, top_d, sub_d, av_ms):
+def node_lv2_rate_ms(node, rate):
+    if not node:
+        return 0.0
+    params = (node.get("info") or {}).get("params") or {}
+    plist = params.get("ProcessLatency") or []
+    if not plist:
+        return 0.0
+    e = plist[0]
+    q = float(e.get("quantum", 0.0))
+    r = float(e.get("rate", 0.0))
+    return (q * 0.0 + r / rate) * 1000.0
+
+def write_live(lap_raw, sub_raw, lap_total, sub_total, top_d, sub_d, av_ms):
     ts = time.strftime("%H:%M:%S")
     tmp = live_path + ".tmp"
     content = (
         f"SYNC_LAP_RAW_MS={lap_raw:.2f}\n"
         f"SYNC_SUB_RAW_MS={sub_raw:.2f}\n"
+        f"SYNC_LAP_TOTAL_MS={lap_total:.2f}\n"
+        f"SYNC_SUB_TOTAL_MS={sub_total:.2f}\n"
         f"SYNC_TOP_DELAY_MS={top_d:.2f}\n"
         f"SYNC_SUB_DELAY_MS={sub_d:.2f}\n"
         f"SYNC_AV_MS={av_ms:.2f}\n"
@@ -1505,6 +1525,7 @@ def write_live(lap_raw, sub_raw, top_d, sub_d, av_ms):
     with open(log_path, "a", encoding="utf-8") as f:
         f.write(
             f"[{ts}] lap_raw={lap_raw:.1f}ms sub_raw={sub_raw:.1f}ms "
+            f"lap_tot={lap_total:.1f}ms sub_tot={sub_total:.1f}ms "
             f"top_delay={top_d:.1f}ms sub_delay={sub_d:.1f}ms av_sync={av_ms:.1f}ms\n"
         )
 
@@ -1568,38 +1589,44 @@ while running:
             lap_raw = input_lat_ms(lap_node, quantum, rate)
             sub_raw = input_lat_ms(sub_node, quantum, rate)
             if lap_raw is not None and sub_raw is not None:
-                lap_total = lap_raw + lap_off
-                sub_total = sub_raw + sub_off
-                diff = sub_total - lap_total
-                target_top = max(0.0, min(max_delay_ms, diff))
-                target_sub = max(0.0, min(max_delay_ms, -diff))
-                target_lap_proc_ns = int(round((lap_off + target_top) * 1_000_000.0))
-                target_sub_proc_ns = int(round((sub_off + target_sub) * 1_000_000.0))
+                # Skip Bluetooth cold-start 0 ms readings before A2DP delay reporting settles
+                if echo_sink.startswith("bluez_output.") and sub_raw < 1.0:
+                    pass
+                else:
+                    top_lv2_ms = node_lv2_rate_ms(top_br, rate)
+                    sub_lv2_ms = node_lv2_rate_ms(sub_br, rate)
+                    lap_total = lap_raw + top_lv2_ms + lap_off
+                    sub_total = sub_raw + sub_lv2_ms + sub_off
+                    diff = sub_total - lap_total
+                    target_top = max(0.0, min(max_delay_ms, diff))
+                    target_sub = max(0.0, min(max_delay_ms, -diff))
+                    target_lap_proc_ns = int(round((lap_off + target_top) * 1_000_000.0))
+                    target_sub_proc_ns = int(round((sub_off + target_sub) * 1_000_000.0))
 
-                if (
-                    first_apply
-                    or abs(target_top - last_top) >= deadband
-                    or abs(target_sub - last_sub) >= deadband
-                    or abs(lap_off - last_lap_off) >= 0.05
-                    or abs(sub_off - last_sub_off) >= 0.05
-                ):
-                    s_top = f"{target_top / 1000.0:.6f}"
-                    s_sub = f"{target_sub / 1000.0:.6f}"
-                    top_id = top_br["id"]
-                    sub_id = sub_br["id"]
-                    set_param(top_id, "Props", f"{{ params = [ \"top_delayL:Delay (s)\" {s_top} \"top_delayR:Delay (s)\" {s_top} ] }}")
-                    set_param(sub_id, "Props", f"{{ params = [ \"sub_delayL:Delay (s)\" {s_sub} \"sub_delayR:Delay (s)\" {s_sub} ] }}")
-                    set_param(top_id, "ProcessLatency", f"{{ ns = {target_lap_proc_ns} }}")
-                    set_param(sub_id, "ProcessLatency", f"{{ ns = {target_sub_proc_ns} }}")
+                    if (
+                        first_apply
+                        or abs(target_top - last_top) >= deadband
+                        or abs(target_sub - last_sub) >= deadband
+                        or abs(lap_off - last_lap_off) >= 0.05
+                        or abs(sub_off - last_sub_off) >= 0.05
+                    ):
+                        s_top = f"{target_top / 1000.0:.6f}"
+                        s_sub = f"{target_sub / 1000.0:.6f}"
+                        top_id = top_br["id"]
+                        sub_id = sub_br["id"]
+                        set_param(top_id, "Props", f"{{ params = [ \"top_delayL:Delay (s)\" {s_top} \"top_delayR:Delay (s)\" {s_top} ] }}")
+                        set_param(sub_id, "Props", f"{{ params = [ \"sub_delayL:Delay (s)\" {s_sub} \"sub_delayR:Delay (s)\" {s_sub} ] }}")
+                        set_param(top_id, "ProcessLatency", f"{{ ns = {target_lap_proc_ns} }}")
+                        set_param(sub_id, "ProcessLatency", f"{{ ns = {target_sub_proc_ns} }}")
 
-                    av_ms = max(lap_total, sub_total)
-                    write_live(lap_raw, sub_raw, target_top, target_sub, av_ms)
+                        av_ms = max(lap_total, sub_total)
+                        write_live(lap_raw, sub_raw, lap_total, sub_total, target_top, target_sub, av_ms)
 
-                    first_apply = False
-                    last_top = target_top
-                    last_sub = target_sub
-                    last_lap_off = lap_off
-                    last_sub_off = sub_off
+                        first_apply = False
+                        last_top = target_top
+                        last_sub = target_sub
+                        last_lap_off = lap_off
+                        last_sub_off = sub_off
 
     end_t = time.monotonic() + interval
     while running and time.monotonic() < end_t:
@@ -1627,10 +1654,11 @@ print_latency_once() {
     pw-dump 2>/dev/null | python3 -c '
 import json, sys
 
-laptop_name, sub_name, lap_off_s, sub_off_s, delay_s = sys.argv[1:6]
+laptop_name, sub_name, lap_off_s, sub_off_s, delay_s, auto_sync_s = sys.argv[1:7]
 lap_off_cfg = float(lap_off_s or 0.0)
 sub_off_cfg = float(sub_off_s or 0.0)
 manual_delay = float(delay_s or 0.0)
+auto_sync = (auto_sync_s == "1")
 
 try:
     objs = json.load(sys.stdin)
@@ -1730,8 +1758,24 @@ if top_br:
     print(f"  Branch:     mbp_top_echo  state={node_state(top_br)}  offset={top_off:.1f} ms  total={fmt_range(top_tot)}")
 else:
     print(f"  Branch:     mbp_top_echo  not running  (configured offset={lap_off_cfg:.1f} ms)")
-if manual_delay > 0.0:
+if manual_delay > 0.0 and not auto_sync:
     print(f"  Note:       manual top_delay={manual_delay:.1f} ms (unreported by builtin delay)")
+
+if lap_off_cfg < 1.0:
+    try:
+        with open("/usr/share/t2-linux-audio/15_1/graph.json", "r", encoding="utf-8") as gf:
+            g = json.load(gf)
+        for nd in (g.get("filter.graph") or {}).get("nodes") or []:
+            if nd.get("label") == "convolver":
+                cfg = nd.get("config") or {}
+                fns = cfg.get("filename") or []
+                if isinstance(fns, str):
+                    fns = [fns]
+                if any(("woofers-48k.wav" in f or "tweeters-48k.wav" in f) and "baked-" not in f for f in fns) and "latency" not in cfg:
+                    print("  Hint:       installed graph.json uses unbaked FIRs (~85.3 ms unreported peak delay); try \x27offset-laptop 85\x27 or \x27./apply.sh --bake\x27")
+                    break
+    except Exception:
+        pass
 
 if sub_name:
     print(f"Sub ({sub_name}):")
@@ -1747,19 +1791,37 @@ else:
 eff_top = top_tot[1] if (top_br and top_tot[1] is not None) else (lap_raw[1] + lap_off_cfg if lap_raw[1] is not None else None)
 eff_sub = sub_tot[1] if (sub_br and sub_tot[1] is not None) else (sub_raw[1] + sub_off_cfg if sub_raw[1] is not None else None)
 
-print("Auto-Sync (combine.latency-compensate):")
-if eff_top is not None and eff_sub is not None:
-    diff_ms = eff_top - eff_sub
-    comp_ms = abs(diff_ms)
-    comp_samp = int(round(comp_ms / 1000.0 * rate))
-    if comp_ms < 0.05:
-        print("  In sync:    0.0 ms (0 samples) compensation needed")
-    elif diff_ms > 0:
-        print(f"  Faster:     sub  -> PipeWire delays sub by {comp_ms:.1f} ms ({comp_samp} samples @ {rate} Hz)")
+if auto_sync:
+    print("Auto-Sync (continuous loop, combine.latency-compensate=false):")
+    if lap_raw[1] is not None and sub_raw[1] is not None:
+        if sub_name.startswith("bluez_output.") and sub_raw[1] < 1.0:
+            print("  Waiting:    Bluetooth sink reports 0.0 ms until A2DP playback starts")
+        else:
+            l_tot = lap_raw[1] + lap_off_cfg
+            s_tot = sub_raw[1] + (5.0 if sub_br else 0.0) + sub_off_cfg
+            diff_ms = s_tot - l_tot
+            if abs(diff_ms) < 0.05:
+                print(f"  In sync:    laptop={l_tot:.1f} ms  sub={s_tot:.1f} ms  (0.0 ms delay)")
+            elif diff_ms > 0:
+                print(f"  Target:     laptop={l_tot:.1f} ms  sub={s_tot:.1f} ms  -> loop delays laptop by {diff_ms:.1f} ms")
+            else:
+                print(f"  Target:     laptop={l_tot:.1f} ms  sub={s_tot:.1f} ms  -> loop delays sub by {-diff_ms:.1f} ms")
     else:
-        print(f"  Faster:     laptop -> PipeWire delays laptop by {comp_ms:.1f} ms ({comp_samp} samples @ {rate} Hz)")
+        print("  Unavailable (waiting for both endpoints to report latency)")
 else:
-    print("  Unavailable (waiting for both endpoints to report latency)")
+    print("Auto-Sync (combine.latency-compensate):")
+    if eff_top is not None and eff_sub is not None:
+        diff_ms = eff_top - eff_sub
+        comp_ms = abs(diff_ms)
+        comp_samp = int(round(comp_ms / 1000.0 * rate))
+        if comp_ms < 0.05:
+            print("  In sync:    0.0 ms (0 samples) compensation needed")
+        elif diff_ms > 0:
+            print(f"  Faster:     sub  -> PipeWire delays sub by {comp_ms:.1f} ms ({comp_samp} samples @ {rate} Hz)")
+        else:
+            print(f"  Faster:     laptop -> PipeWire delays laptop by {comp_ms:.1f} ms ({comp_samp} samples @ {rate} Hz)")
+    else:
+        print("  Unavailable (waiting for both endpoints to report latency)")
 
 comb_state = node_state(comb_node)
 comb_lat = lat_ms(comb_node, "Input")
@@ -1770,7 +1832,7 @@ else:
     print(f"  state={comb_state}  reported_upstream={fmt_range(comb_lat)}")
     if comb_state != "running":
         print("  Note: PipeWire updates upstream lip-sync latency once an audio/video stream plays")
-' "${LAPTOP_SINK:-$DEFAULT_LAPTOP_SINK}" "${ECHO_SINK:-}" "${LAPTOP_OFFSET_MS:-0.0}" "${SUB_OFFSET_MS:-0.0}" "${DELAY_MS:-0.0}"
+' "${LAPTOP_SINK:-$DEFAULT_LAPTOP_SINK}" "${ECHO_SINK:-}" "${LAPTOP_OFFSET_MS:-0.0}" "${SUB_OFFSET_MS:-0.0}" "${DELAY_MS:-0.0}" "${AUTO_SYNC:-0}"
     if [[ "${AUTO_SYNC:-0}" -eq 1 ]]; then
         if is_sync_running; then
             echo "Sync Loop:  RUNNING (PID $(cat "$SYNC_PID_FILE"), interval=${SYNC_INTERVAL:-1.0}s, deadband=${SYNC_DEADBAND_MS:-2.0}ms)"
