@@ -28,6 +28,9 @@ Usage:
   echo-show-bass.sh gain <dB>
   echo-show-bass.sh delay <ms>
   echo-show-bass.sh polarity
+  echo-show-bass.sh latency [--watch [sec]]
+  echo-show-bass.sh offset-laptop <ms>
+  echo-show-bass.sh offset-sub <ms>
 
 Options (for on/start):
   --mode <crossover|spillover>   Routing topology (default: crossover)
@@ -35,6 +38,8 @@ Options (for on/start):
   --lp <Hz>                      Crossover / low-pass ceiling in Hz (default: 150.0)
   --gain <dB>                    Subwoofer acoustic gain trim in dB (default: 0.0)
   --delay <ms>                   Extra sync delay on laptop branch in ms (default: 0.0)
+  --laptop-offset <ms>           Unreported laptop latency (ProcessLatency) for auto-sync/lip-sync (default: 0.0)
+  --sub-offset <ms>              Unreported sub latency (ProcessLatency) for auto-sync/lip-sync (default: 0.0)
   --invert                       Invert subwoofer polarity
   --synth                        Enable Bankstown sub-bass harmonic synth (25 Hz -> hp)
   --threshold <dB>               Spillover compressor threshold in dB (default: -16.0)
@@ -56,6 +61,8 @@ Examples:
   ./echo-show-bass.sh on --mode spillover --threshold -18 --synth --gain 2.5
   ./echo-show-bass.sh gain 4.5
   ./echo-show-bass.sh delay 60
+  ./echo-show-bass.sh offset-sub 40
+  ./echo-show-bass.sh latency --watch 0.5
   ./echo-show-bass.sh polarity
   ./echo-show-bass.sh off
 EOF
@@ -76,6 +83,16 @@ fmt_float() {
 
 ms_to_sec() {
     python3 -c 'import sys; print(f"{float(sys.argv[1])/1000.0:.6f}")' "$1"
+}
+
+ms_to_ns() {
+    python3 -c '
+import math, sys
+ms = float(sys.argv[1])
+if not math.isfinite(ms) or ms < 0:
+    sys.exit(1)
+print(int(round(ms * 1_000_000.0)))
+' "$1"
 }
 
 find_node_state() {
@@ -198,6 +215,8 @@ LP_HZ=$(printf '%q' "$LP_HZ")
 GAIN_DB=$(printf '%q' "$GAIN_DB")
 DELAY_MS=$(printf '%q' "$DELAY_MS")
 MAX_DELAY_MS=$(printf '%q' "${MAX_DELAY_MS:-10000}")
+LAPTOP_OFFSET_MS=$(printf '%q' "${LAPTOP_OFFSET_MS:-0.0}")
+SUB_OFFSET_MS=$(printf '%q' "${SUB_OFFSET_MS:-0.0}")
 POLARITY=$(printf '%q' "$POLARITY")
 SYNTH=$(printf '%q' "$SYNTH")
 THRESHOLD_DB=$(printf '%q' "$THRESHOLD_DB")
@@ -869,6 +888,8 @@ cmd_on() {
     LP_HZ="150.0"
     GAIN_DB="0.0"
     DELAY_MS="0.0"
+    LAPTOP_OFFSET_MS="0.0"
+    SUB_OFFSET_MS="0.0"
     POLARITY="1"
     SYNTH="0"
     THRESHOLD_DB="-16.0"
@@ -897,6 +918,12 @@ cmd_on() {
             --delay)
                 [[ $# -ge 2 ]] || die "--delay requires a value"
                 DELAY_MS="$2"; shift 2 ;;
+            --laptop-offset)
+                [[ $# -ge 2 ]] || die "--laptop-offset requires a value"
+                LAPTOP_OFFSET_MS="$2"; shift 2 ;;
+            --sub-offset)
+                [[ $# -ge 2 ]] || die "--sub-offset requires a value"
+                SUB_OFFSET_MS="$2"; shift 2 ;;
             --invert)
                 POLARITY="-1"; shift ;;
             --synth)
@@ -952,6 +979,8 @@ if not math.isfinite(d) or d < 0:
     sys.exit(1)
 print(max(10000, int(math.ceil(d + 1000))))
 ' "$DELAY_MS")" || die "Invalid --delay '$DELAY_MS' (must be >= 0 ms)"
+    ms_to_ns "$LAPTOP_OFFSET_MS" >/dev/null || die "Invalid --laptop-offset '$LAPTOP_OFFSET_MS' (must be >= 0 ms)"
+    ms_to_ns "$SUB_OFFSET_MS" >/dev/null || die "Invalid --sub-offset '$SUB_OFFSET_MS' (must be >= 0 ms)"
     mkdir -p "$STATE_DIR"
 
     # Capture current default sink & volume before any card-profile switch
@@ -1088,7 +1117,7 @@ print(max(10000, int(math.ceil(d + 1000))))
         echo "  Mode:       $MODE"
         echo "  Band:       $HP_HZ Hz - $LP_HZ Hz (synth=$SYNTH)"
         echo "  Gain:       $GAIN_DB dB (polarity=$POLARITY)"
-        echo "  Delay:      $DELAY_MS ms"
+        echo "  Delay:      $DELAY_MS ms (offsets: laptop=${LAPTOP_OFFSET_MS}ms sub=${SUB_OFFSET_MS}ms)"
         echo "  Threshold:  $THRESHOLD_DB dB"
         echo "  Laptop:     $LAPTOP_SINK"
         if [[ "$JACK" -eq 1 ]]; then
@@ -1164,6 +1193,8 @@ print(max(10000, int(math.ceil(d + 1000))))
         exit 1
     fi
 
+    apply_branch_offsets
+
     local laptop_id echo_id
     laptop_id="$(find_node_id "$LAPTOP_SINK")"
     echo_id="$(find_node_id "$ECHO_SINK")"
@@ -1187,6 +1218,7 @@ print(max(10000, int(math.ceil(d + 1000))))
     echo "2.1 subwoofer active (PID $new_pid, default sink ID $master_id: mbp_echo_21)"
     echo "  Mode:       $MODE | Band: $HP_HZ-$LP_HZ Hz | Synth: $SYNTH"
     echo "  Gain:       $GAIN_DB dB (polarity=$POLARITY) | Laptop delay: $DELAY_MS ms"
+    echo "  Offsets:    laptop=${LAPTOP_OFFSET_MS} ms | sub=${SUB_OFFSET_MS} ms (ProcessLatency)"
     echo "  Laptop:     $LAPTOP_SINK"
     if [[ "$JACK" -eq 1 ]]; then
         echo "  Output:     jack ($JACK_ALSA_PATH -> $ECHO_SINK)"
@@ -1212,7 +1244,7 @@ cmd_status() {
         echo "  Mode:       $MODE"
         echo "  Band:       $HP_HZ Hz - $LP_HZ Hz (synth=$SYNTH)"
         echo "  Gain:       $GAIN_DB dB (polarity=$POLARITY)"
-        echo "  Delay:      $DELAY_MS ms"
+        echo "  Delay:      $DELAY_MS ms (offsets: laptop=${LAPTOP_OFFSET_MS:-0.0}ms sub=${SUB_OFFSET_MS:-0.0}ms)"
         echo "  Threshold:  $THRESHOLD_DB dB"
         echo "  Laptop:     $LAPTOP_SINK"
         if [[ "${JACK:-0}" -eq 1 ]]; then
@@ -1285,6 +1317,270 @@ if not math.isfinite(d) or d < 0 or d > m:
     echo "Updated laptop sync delay to $DELAY_MS ms (${delay_s}s)"
 }
 
+apply_branch_offsets() {
+    local laptop_ns sub_ns top_id sub_id
+    laptop_ns="$(ms_to_ns "${LAPTOP_OFFSET_MS:-0.0}")" || die "Invalid LAPTOP_OFFSET_MS '${LAPTOP_OFFSET_MS:-}'"
+    sub_ns="$(ms_to_ns "${SUB_OFFSET_MS:-0.0}")" || die "Invalid SUB_OFFSET_MS '${SUB_OFFSET_MS:-}'"
+
+    top_id="$(find_node_id "mbp_top_echo")"
+    sub_id="$(find_node_id "echo_show_sub")"
+    if [[ -n "$top_id" ]]; then
+        pw-cli set-param "$top_id" ProcessLatency "{ ns = $laptop_ns }" >/dev/null
+    fi
+    if [[ -n "$sub_id" ]]; then
+        pw-cli set-param "$sub_id" ProcessLatency "{ ns = $sub_ns }" >/dev/null
+    fi
+}
+
+print_latency_once() {
+    pw-dump 2>/dev/null | python3 -c '
+import json, sys
+
+laptop_name, sub_name, lap_off_s, sub_off_s, delay_s = sys.argv[1:6]
+lap_off_cfg = float(lap_off_s or 0.0)
+sub_off_cfg = float(sub_off_s or 0.0)
+manual_delay = float(delay_s or 0.0)
+
+try:
+    objs = json.load(sys.stdin)
+except Exception as exc:
+    print(f"Error parsing pw-dump output: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+rate = 48000
+quantum = 1024
+for o in objs:
+    if o.get("type") == "PipeWire:Interface:Metadata" and (o.get("props") or {}).get("metadata.name") == "settings":
+        for m in o.get("metadata") or []:
+            k = m.get("key")
+            v = m.get("value")
+            if k == "clock.rate":
+                try:
+                    rate = int(v)
+                except Exception:
+                    pass
+            elif k == "clock.quantum":
+                try:
+                    quantum = int(v)
+                except Exception:
+                    pass
+
+nodes = {}
+for o in objs:
+    if o.get("type") == "PipeWire:Interface:Node":
+        info = o.get("info") or {}
+        name = (info.get("props") or {}).get("node.name")
+        if name:
+            nodes[name] = o
+
+def lat_ms(node, direction="Input"):
+    if not node:
+        return (None, None)
+    params = (node.get("info") or {}).get("params") or {}
+    for entry in params.get("Latency") or []:
+        if entry.get("direction") == direction:
+            q_min = float(entry.get("minQuantum", 0.0))
+            q_max = float(entry.get("maxQuantum", 0.0))
+            r_min = float(entry.get("minRate", 0.0))
+            r_max = float(entry.get("maxRate", 0.0))
+            n_min = float(entry.get("minNs", 0.0))
+            n_max = float(entry.get("maxNs", 0.0))
+            lo = (q_min * quantum / rate + r_min / rate) * 1000.0 + n_min / 1e6
+            hi = (q_max * quantum / rate + r_max / rate) * 1000.0 + n_max / 1e6
+            return (lo, hi)
+    return (None, None)
+
+def proc_ms(node):
+    if not node:
+        return 0.0
+    params = (node.get("info") or {}).get("params") or {}
+    plist = params.get("ProcessLatency") or []
+    if not plist:
+        return 0.0
+    e = plist[0]
+    q = float(e.get("quantum", 0.0))
+    r = float(e.get("rate", 0.0))
+    n = float(e.get("ns", 0.0))
+    return (q * quantum / rate + r / rate) * 1000.0 + n / 1e6
+
+def fmt_range(pair):
+    lo, hi = pair
+    if lo is None:
+        return "n/a"
+    if abs(hi - lo) < 0.05:
+        return f"{hi:.1f} ms"
+    return f"{lo:.1f}-{hi:.1f} ms"
+
+def node_state(node):
+    if not node:
+        return "missing"
+    return (node.get("info") or {}).get("state", "unknown")
+
+q_ms = (quantum / rate) * 1000.0
+print(f"Clock: {quantum} / {rate} Hz ({q_ms:.1f} ms/quantum)")
+
+lap_node = nodes.get(laptop_name)
+top_br = nodes.get("mbp_top_echo")
+sub_node = nodes.get(sub_name) if sub_name else None
+sub_br = nodes.get("echo_show_sub")
+comb_node = nodes.get("mbp_echo_21")
+
+lap_raw = lat_ms(lap_node, "Input")
+top_tot = lat_ms(top_br, "Input")
+top_off = proc_ms(top_br) if top_br else lap_off_cfg
+
+sub_raw = lat_ms(sub_node, "Input")
+sub_tot = lat_ms(sub_br, "Input")
+sub_off = proc_ms(sub_br) if sub_br else sub_off_cfg
+
+print(f"Laptop ({laptop_name}):")
+print(f"  Endpoint:   state={node_state(lap_node)}  raw_reported={fmt_range(lap_raw)}")
+if top_br:
+    print(f"  Branch:     mbp_top_echo  state={node_state(top_br)}  offset={top_off:.1f} ms  total={fmt_range(top_tot)}")
+else:
+    print(f"  Branch:     mbp_top_echo  not running  (configured offset={lap_off_cfg:.1f} ms)")
+if manual_delay > 0.0:
+    print(f"  Note:       manual top_delay={manual_delay:.1f} ms (unreported by builtin delay)")
+
+if sub_name:
+    print(f"Sub ({sub_name}):")
+    print(f"  Endpoint:   state={node_state(sub_node)}  raw_reported={fmt_range(sub_raw)}")
+else:
+    print("Sub (none detected):")
+    print("  Endpoint:   not connected")
+if sub_br:
+    print(f"  Branch:     echo_show_sub  state={node_state(sub_br)}  offset={sub_off:.1f} ms  total={fmt_range(sub_tot)}")
+else:
+    print(f"  Branch:     echo_show_sub  not running  (configured offset={sub_off_cfg:.1f} ms)")
+
+eff_top = top_tot[1] if (top_br and top_tot[1] is not None) else (lap_raw[1] + lap_off_cfg if lap_raw[1] is not None else None)
+eff_sub = sub_tot[1] if (sub_br and sub_tot[1] is not None) else (sub_raw[1] + sub_off_cfg if sub_raw[1] is not None else None)
+
+print("Auto-Sync (combine.latency-compensate):")
+if eff_top is not None and eff_sub is not None:
+    diff_ms = eff_top - eff_sub
+    comp_ms = abs(diff_ms)
+    comp_samp = int(round(comp_ms / 1000.0 * rate))
+    if comp_ms < 0.05:
+        print("  In sync:    0.0 ms (0 samples) compensation needed")
+    elif diff_ms > 0:
+        print(f"  Faster:     sub  -> PipeWire delays sub by {comp_ms:.1f} ms ({comp_samp} samples @ {rate} Hz)")
+    else:
+        print(f"  Faster:     laptop -> PipeWire delays laptop by {comp_ms:.1f} ms ({comp_samp} samples @ {rate} Hz)")
+else:
+    print("  Unavailable (waiting for both endpoints to report latency)")
+
+comb_state = node_state(comb_node)
+comb_lat = lat_ms(comb_node, "Input")
+print("Video Player Lip-Sync (mbp_echo_21):")
+if not comb_node:
+    print("  not running")
+else:
+    print(f"  state={comb_state}  reported_upstream={fmt_range(comb_lat)}")
+    if comb_state != "running":
+        print("  Note: PipeWire updates upstream lip-sync latency once an audio/video stream plays")
+' "${LAPTOP_SINK:-$DEFAULT_LAPTOP_SINK}" "${ECHO_SINK:-}" "${LAPTOP_OFFSET_MS:-0.0}" "${SUB_OFFSET_MS:-0.0}" "${DELAY_MS:-0.0}"
+}
+
+cmd_latency() {
+    local watch=0 interval="0.5"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --watch|-w)
+                watch=1
+                if [[ $# -ge 2 && "$2" != -* ]]; then
+                    interval="$2"
+                    shift 2
+                else
+                    shift
+                fi
+                ;;
+            -h|--help)
+                usage; exit 0 ;;
+            *)
+                die "Unknown option for latency: $1" ;;
+        esac
+    done
+
+    have pw-dump || die "pw-dump is required"
+    have python3 || die "python3 is required"
+
+    if [[ "$watch" -eq 1 ]]; then
+        python3 -c '
+import math, sys
+v = float(sys.argv[1])
+if not math.isfinite(v) or v <= 0:
+    sys.exit(1)
+' "$interval" || die "Invalid watch interval '$interval' (must be > 0 seconds)"
+    fi
+
+    if [[ -f "$STATE_FILE" ]]; then
+        load_state
+    else
+        LAPTOP_SINK="$DEFAULT_LAPTOP_SINK"
+        ECHO_SINK=""
+        LAPTOP_OFFSET_MS="0.0"
+        SUB_OFFSET_MS="0.0"
+        DELAY_MS="0.0"
+    fi
+
+    if [[ -z "${ECHO_SINK:-}" ]] && have jq; then
+        ECHO_SINK="$(detect_echo_show_sink || true)"
+    fi
+
+    if [[ "$watch" -eq 0 ]]; then
+        print_latency_once
+        return 0
+    fi
+
+    while true; do
+        if [[ -t 1 ]]; then
+            printf '\033[H\033[2J'
+        fi
+        printf '=== %s (refresh %ss, Ctrl-C to stop) ===\n' "$(date +%H:%M:%S)" "$interval"
+        print_latency_once
+        sleep "$interval"
+    done
+}
+
+cmd_offset_laptop() {
+    [[ $# -ge 1 ]] || die "Usage: $0 offset-laptop <ms>"
+    ms_to_ns "$1" >/dev/null || die "Invalid offset '$1' (must be >= 0 ms)"
+    is_running || die "Echo Show 2.1 pipeline is not running"
+    load_state
+    LAPTOP_OFFSET_MS="$1"
+
+    local top_id laptop_ns
+    top_id="$(find_node_id "mbp_top_echo")"
+    [[ -n "$top_id" ]] || die "mbp_top_echo node not found"
+    laptop_ns="$(ms_to_ns "$LAPTOP_OFFSET_MS")"
+
+    pw-cli set-param "$top_id" ProcessLatency "{ ns = $laptop_ns }" >/dev/null
+    save_state
+    echo "Updated laptop ProcessLatency offset to $LAPTOP_OFFSET_MS ms (${laptop_ns} ns)"
+    sleep 0.1
+    print_latency_once
+}
+
+cmd_offset_sub() {
+    [[ $# -ge 1 ]] || die "Usage: $0 offset-sub <ms>"
+    ms_to_ns "$1" >/dev/null || die "Invalid offset '$1' (must be >= 0 ms)"
+    is_running || die "Echo Show 2.1 pipeline is not running"
+    load_state
+    SUB_OFFSET_MS="$1"
+
+    local sub_id sub_ns
+    sub_id="$(find_node_id "echo_show_sub")"
+    [[ -n "$sub_id" ]] || die "echo_show_sub node not found"
+    sub_ns="$(ms_to_ns "$SUB_OFFSET_MS")"
+
+    pw-cli set-param "$sub_id" ProcessLatency "{ ns = $sub_ns }" >/dev/null
+    save_state
+    echo "Updated sub ProcessLatency offset to $SUB_OFFSET_MS ms (${sub_ns} ns)"
+    sleep 0.1
+    print_latency_once
+}
+
 cmd_polarity() {
     is_running || die "Echo Show 2.1 pipeline is not running"
     load_state
@@ -1333,6 +1629,18 @@ main() {
             ;;
         polarity)
             cmd_polarity
+            ;;
+        latency)
+            shift
+            cmd_latency "$@"
+            ;;
+        offset-laptop)
+            shift
+            cmd_offset_laptop "$@"
+            ;;
+        offset-sub)
+            shift
+            cmd_offset_sub "$@"
             ;;
         *)
             die "Unknown command '$subcmd' (try --help)"
