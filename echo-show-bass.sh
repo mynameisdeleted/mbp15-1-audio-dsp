@@ -14,6 +14,9 @@ LOG_FILE="$STATE_DIR/pipewire.log"
 STATE_FILE="$STATE_DIR/state.env"
 PREV_SINK_FILE="$STATE_DIR/prev_sink"
 PREV_PROFILE_FILE="$STATE_DIR/prev_card_profile"
+SYNC_PID_FILE="$STATE_DIR/sync.pid"
+SYNC_LOG_FILE="$STATE_DIR/sync.log"
+SYNC_LIVE_FILE="$STATE_DIR/sync_live.env"
 
 DEFAULT_FALLBACK_TARGET="bluez_output.7C_D5_66_36_ED_F4.1"
 DEFAULT_LAPTOP_SINK="audio_effect.t2-151-speakers"
@@ -40,6 +43,10 @@ Options (for on/start):
   --delay <ms>                   Extra sync delay on laptop branch in ms (default: 0.0)
   --laptop-offset <ms>           Unreported laptop latency (ProcessLatency) for auto-sync/lip-sync (default: 0.0)
   --sub-offset <ms>              Unreported sub latency (ProcessLatency) for auto-sync/lip-sync (default: 0.0)
+  --auto-sync                    Continuously match lower-latency branch to reported endpoint latency (default for BT)
+  --no-auto-sync                 Disable continuous sync loop; use PipeWire combine.latency-compensate
+  --sync-interval <sec>          Auto-sync poll interval in seconds (default: 1.0)
+  --sync-deadband <ms>           Minimum latency change in ms before updating delay (default: 2.0)
   --invert                       Invert subwoofer polarity
   --synth                        Enable Bankstown sub-bass harmonic synth (25 Hz -> hp)
   --threshold <dB>               Spillover compressor threshold in dB (default: -16.0)
@@ -217,6 +224,9 @@ DELAY_MS=$(printf '%q' "$DELAY_MS")
 MAX_DELAY_MS=$(printf '%q' "${MAX_DELAY_MS:-10000}")
 LAPTOP_OFFSET_MS=$(printf '%q' "${LAPTOP_OFFSET_MS:-0.0}")
 SUB_OFFSET_MS=$(printf '%q' "${SUB_OFFSET_MS:-0.0}")
+AUTO_SYNC=$(printf '%q' "${AUTO_SYNC:-0}")
+SYNC_INTERVAL=$(printf '%q' "${SYNC_INTERVAL:-1.0}")
+SYNC_DEADBAND_MS=$(printf '%q' "${SYNC_DEADBAND_MS:-2.0}")
 POLARITY=$(printf '%q' "$POLARITY")
 SYNTH=$(printf '%q' "$SYNTH")
 THRESHOLD_DB=$(printf '%q' "$THRESHOLD_DB")
@@ -324,6 +334,8 @@ EOF
     sub_tail_nodes=$(cat <<EOF
                     { type = builtin label = mixer name = sub_gainL control = { "Gain 1" = $gain_signed } }
                     { type = builtin label = mixer name = sub_gainR control = { "Gain 1" = $gain_signed } }
+                    { type = builtin label = delay name = sub_delayL config = { "max-delay" = $max_delay_s "latency" = 0.000000 } control = { "Delay (s)" = 0.000000 "Feedback" = 0.000000 "Feedforward" = 0.000000 } }
+                    { type = builtin label = delay name = sub_delayR config = { "max-delay" = $max_delay_s "latency" = 0.000000 } control = { "Delay (s)" = 0.000000 "Feedback" = 0.000000 "Feedforward" = 0.000000 } }
                     {
                         type   = lv2
                         plugin = "http://plugin.org.uk/swh-plugins/fastLookaheadLimiter"
@@ -333,8 +345,10 @@ EOF
 EOF
 )
     sub_tail_links=$(cat <<'EOF'
-                    { output = "sub_gainL:Out" input = "sub_lim:in_1" }
-                    { output = "sub_gainR:Out" input = "sub_lim:in_2" }
+                    { output = "sub_gainL:Out"  input = "sub_delayL:In" }
+                    { output = "sub_gainR:Out"  input = "sub_delayR:In" }
+                    { output = "sub_delayL:Out" input = "sub_lim:in_1" }
+                    { output = "sub_delayR:Out" input = "sub_lim:in_2" }
 EOF
 )
     sub_outputs='[ "sub_lim:out_1" "sub_lim:out_2" ]'
@@ -708,13 +722,16 @@ EOF
         fi
     fi
 
-    local sub_desc master_desc
+    local sub_desc master_desc combine_comp="true"
     if [[ "${JACK:-0}" -eq 1 ]]; then
         sub_desc="Headphone Jack Sub ($HP_HZ-$LP_HZ Hz)"
         master_desc="MBP + Jack Sub 2.1"
     else
         sub_desc="Echo Show Bass ($HP_HZ-$LP_HZ Hz)"
         master_desc="MBP + Echo Show 2.1"
+    fi
+    if [[ "${AUTO_SYNC:-0}" -eq 1 ]]; then
+        combine_comp="false"
     fi
 
     cat >"$CONF_FILE" <<EOF
@@ -802,7 +819,7 @@ $sub_links
             combine.mode               = sink
             node.name                  = "mbp_echo_21"
             node.description           = "$master_desc"
-            combine.latency-compensate = true
+            combine.latency-compensate = $combine_comp
             combine.props = {
                 audio.position = [ FL FR ]
             }
@@ -830,6 +847,8 @@ EOF
 }
 
 stop_pipeline() {
+    stop_sync_loop
+
     local restore_sink="$DEFAULT_LAPTOP_SINK"
     if [[ -f "$PREV_SINK_FILE" ]]; then
         local saved
@@ -890,6 +909,10 @@ cmd_on() {
     DELAY_MS="0.0"
     LAPTOP_OFFSET_MS="0.0"
     SUB_OFFSET_MS="0.0"
+    AUTO_SYNC="1"
+    AUTO_SYNC_SET="0"
+    SYNC_INTERVAL="1.0"
+    SYNC_DEADBAND_MS="2.0"
     POLARITY="1"
     SYNTH="0"
     THRESHOLD_DB="-16.0"
@@ -924,6 +947,16 @@ cmd_on() {
             --sub-offset)
                 [[ $# -ge 2 ]] || die "--sub-offset requires a value"
                 SUB_OFFSET_MS="$2"; shift 2 ;;
+            --auto-sync)
+                AUTO_SYNC="1"; AUTO_SYNC_SET="1"; shift ;;
+            --no-auto-sync)
+                AUTO_SYNC="0"; AUTO_SYNC_SET="1"; shift ;;
+            --sync-interval)
+                [[ $# -ge 2 ]] || die "--sync-interval requires a value"
+                SYNC_INTERVAL="$2"; shift 2 ;;
+            --sync-deadband)
+                [[ $# -ge 2 ]] || die "--sync-deadband requires a value"
+                SYNC_DEADBAND_MS="$2"; shift 2 ;;
             --invert)
                 POLARITY="-1"; shift ;;
             --synth)
@@ -965,6 +998,13 @@ cmd_on() {
             MONO="1"
         fi
     fi
+    if [[ "$AUTO_SYNC_SET" -eq 0 ]]; then
+        if [[ "$JACK" -eq 1 ]]; then
+            AUTO_SYNC="0"
+        else
+            AUTO_SYNC="1"
+        fi
+    fi
 
     case "$MODE" in
         crossover|spillover) ;;
@@ -981,6 +1021,14 @@ print(max(10000, int(math.ceil(d + 1000))))
 ' "$DELAY_MS")" || die "Invalid --delay '$DELAY_MS' (must be >= 0 ms)"
     ms_to_ns "$LAPTOP_OFFSET_MS" >/dev/null || die "Invalid --laptop-offset '$LAPTOP_OFFSET_MS' (must be >= 0 ms)"
     ms_to_ns "$SUB_OFFSET_MS" >/dev/null || die "Invalid --sub-offset '$SUB_OFFSET_MS' (must be >= 0 ms)"
+    python3 -c '
+import math, sys
+iv = float(sys.argv[1]); db = float(sys.argv[2])
+if not math.isfinite(iv) or iv <= 0:
+    sys.exit(1)
+if not math.isfinite(db) or db < 0:
+    sys.exit(2)
+' "$SYNC_INTERVAL" "$SYNC_DEADBAND_MS" || die "Invalid --sync-interval '$SYNC_INTERVAL' (>0s) or --sync-deadband '$SYNC_DEADBAND_MS' (>=0ms)"
     mkdir -p "$STATE_DIR"
 
     # Capture current default sink & volume before any card-profile switch
@@ -1134,11 +1182,14 @@ print(max(10000, int(math.ceil(d + 1000))))
     fi
 
     if is_running; then
+        stop_sync_loop
         local old_pid
         old_pid="$(cat "$PID_FILE")"
         kill "$old_pid" 2>/dev/null || true
         sleep 0.3
         rm -f "$PID_FILE"
+    else
+        stop_sync_loop
     fi
 
     save_state
@@ -1193,7 +1244,12 @@ print(max(10000, int(math.ceil(d + 1000))))
         exit 1
     fi
 
-    apply_branch_offsets
+    if [[ "$AUTO_SYNC" -eq 1 ]]; then
+        start_sync_loop "$new_pid"
+        sleep 0.3
+    else
+        apply_branch_offsets
+    fi
 
     local laptop_id echo_id
     laptop_id="$(find_node_id "$LAPTOP_SINK")"
@@ -1219,6 +1275,11 @@ print(max(10000, int(math.ceil(d + 1000))))
     echo "  Mode:       $MODE | Band: $HP_HZ-$LP_HZ Hz | Synth: $SYNTH"
     echo "  Gain:       $GAIN_DB dB (polarity=$POLARITY) | Laptop delay: $DELAY_MS ms"
     echo "  Offsets:    laptop=${LAPTOP_OFFSET_MS} ms | sub=${SUB_OFFSET_MS} ms (ProcessLatency)"
+    if [[ "$AUTO_SYNC" -eq 1 ]]; then
+        echo "  Auto-Sync:  loop (PID $(cat "$SYNC_PID_FILE" 2>/dev/null || echo '?'), interval=${SYNC_INTERVAL}s, deadband=${SYNC_DEADBAND_MS}ms)"
+    else
+        echo "  Auto-Sync:  pipewire combine.latency-compensate"
+    fi
     echo "  Laptop:     $LAPTOP_SINK"
     if [[ "$JACK" -eq 1 ]]; then
         echo "  Output:     jack ($JACK_ALSA_PATH -> $ECHO_SINK)"
@@ -1256,6 +1317,15 @@ cmd_status() {
             echo "  Channels:   mono (50/50 L+R)"
         else
             echo "  Channels:   stereo (L/R)"
+        fi
+        if [[ "${AUTO_SYNC:-0}" -eq 1 ]]; then
+            if is_sync_running; then
+                echo "  Auto-Sync:  loop RUNNING (PID $(cat "$SYNC_PID_FILE"), interval=${SYNC_INTERVAL:-1.0}s, deadband=${SYNC_DEADBAND_MS:-2.0}ms)"
+            else
+                echo "  Auto-Sync:  loop STOPPED (interval=${SYNC_INTERVAL:-1.0}s, deadband=${SYNC_DEADBAND_MS:-2.0}ms)"
+            fi
+        else
+            echo "  Auto-Sync:  pipewire combine.latency-compensate"
         fi
     fi
 
@@ -1295,6 +1365,9 @@ cmd_delay() {
     [[ $# -ge 1 ]] || die "Usage: $0 delay <ms>"
     is_running || die "Echo Show 2.1 pipeline is not running"
     load_state
+    if [[ "${AUTO_SYNC:-0}" -eq 1 ]]; then
+        die "Auto-sync loop is actively managing delay. Use '$0 offset-sub <ms>' or '$0 offset-laptop <ms>' to trim sync while preserving A/V lip-sync, or restart with --no-auto-sync for manual delay."
+    fi
     local max_ms="${MAX_DELAY_MS:-10000}"
     if ! python3 -c '
 import math, sys
@@ -1315,6 +1388,224 @@ if not math.isfinite(d) or d < 0 or d > m:
     pw-cli set-param "$top_id" Props "{ params = [ \"top_delayL:Delay (s)\" $delay_s \"top_delayR:Delay (s)\" $delay_s ] }" >/dev/null
     save_state
     echo "Updated laptop sync delay to $DELAY_MS ms (${delay_s}s)"
+}
+
+is_sync_running() {
+    if [[ -f "$SYNC_PID_FILE" ]]; then
+        local spid
+        spid="$(cat "$SYNC_PID_FILE" 2>/dev/null || true)"
+        if [[ -n "$spid" ]] && kill -0 "$spid" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+stop_sync_loop() {
+    if [[ -f "$SYNC_PID_FILE" ]]; then
+        local spid
+        spid="$(cat "$SYNC_PID_FILE" 2>/dev/null || true)"
+        if [[ -n "$spid" ]] && kill -0 "$spid" 2>/dev/null; then
+            kill "$spid" 2>/dev/null || true
+            local waited=0
+            while kill -0 "$spid" 2>/dev/null && [[ "$waited" -lt 10 ]]; do
+                sleep 0.1
+                waited=$((waited + 1))
+            done
+            if kill -0 "$spid" 2>/dev/null; then
+                kill -9 "$spid" 2>/dev/null || true
+            fi
+        fi
+        rm -f "$SYNC_PID_FILE"
+    fi
+    rm -f "$SYNC_LIVE_FILE"
+}
+
+start_sync_loop() {
+    local pw_pid="$1"
+    stop_sync_loop
+    : >"$SYNC_LOG_FILE"
+    nohup python3 -u -c '
+import json, os, shlex, signal, subprocess, sys, time
+
+pw_pid = int(sys.argv[1])
+state_path, live_path, log_path = sys.argv[2:5]
+running = True
+
+def handle_term(_sig, _frame):
+    global running
+    running = False
+
+signal.signal(signal.SIGTERM, handle_term)
+signal.signal(signal.SIGINT, handle_term)
+
+def read_state(path):
+    st = {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                parts = shlex.split(v)
+                st[k.strip()] = parts[0] if parts else ""
+    except Exception:
+        pass
+    return st
+
+def pw_dump():
+    try:
+        p = subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=3)
+        if p.returncode != 0 or not p.stdout:
+            return None
+        return json.loads(p.stdout)
+    except Exception:
+        return None
+
+def set_param(node_id, param, spec):
+    subprocess.run(
+        ["pw-cli", "set-param", str(node_id), param, spec],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=3,
+    )
+
+def input_lat_ms(node, quantum, rate):
+    if not node:
+        return None
+    params = (node.get("info") or {}).get("params") or {}
+    for entry in params.get("Latency") or []:
+        if entry.get("direction") == "Input":
+            q_min = float(entry.get("minQuantum", 0.0))
+            q_max = float(entry.get("maxQuantum", 0.0))
+            r_min = float(entry.get("minRate", 0.0))
+            r_max = float(entry.get("maxRate", 0.0))
+            n_min = float(entry.get("minNs", 0.0))
+            n_max = float(entry.get("maxNs", 0.0))
+            lo = (q_min * quantum / rate + r_min / rate) * 1000.0 + n_min / 1e6
+            hi = (q_max * quantum / rate + r_max / rate) * 1000.0 + n_max / 1e6
+            return 0.5 * (lo + hi)
+    return None
+
+def write_live(lap_raw, sub_raw, top_d, sub_d, av_ms):
+    ts = time.strftime("%H:%M:%S")
+    tmp = live_path + ".tmp"
+    content = (
+        f"SYNC_LAP_RAW_MS={lap_raw:.2f}\n"
+        f"SYNC_SUB_RAW_MS={sub_raw:.2f}\n"
+        f"SYNC_TOP_DELAY_MS={top_d:.2f}\n"
+        f"SYNC_SUB_DELAY_MS={sub_d:.2f}\n"
+        f"SYNC_AV_MS={av_ms:.2f}\n"
+        f"SYNC_UPDATED_AT={ts}\n"
+    )
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(content)
+    os.replace(tmp, live_path)
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(
+            f"[{ts}] lap_raw={lap_raw:.1f}ms sub_raw={sub_raw:.1f}ms "
+            f"top_delay={top_d:.1f}ms sub_delay={sub_d:.1f}ms av_sync={av_ms:.1f}ms\n"
+        )
+
+first_apply = True
+last_top = 0.0
+last_sub = 0.0
+last_lap_off = 0.0
+last_sub_off = 0.0
+
+while running:
+    try:
+        os.kill(pw_pid, 0)
+    except ProcessLookupError:
+        break
+    except PermissionError:
+        pass
+
+    st = read_state(state_path)
+    laptop_sink = st.get("LAPTOP_SINK", "audio_effect.t2-151-speakers")
+    echo_sink = st.get("ECHO_SINK", "")
+    lap_off = float(st.get("LAPTOP_OFFSET_MS", "0.0") or 0.0)
+    sub_off = float(st.get("SUB_OFFSET_MS", "0.0") or 0.0)
+    max_delay_ms = float(st.get("MAX_DELAY_MS", "10000") or 10000.0)
+    interval = max(0.1, float(st.get("SYNC_INTERVAL", "1.0") or 1.0))
+    deadband = max(0.0, float(st.get("SYNC_DEADBAND_MS", "2.0") or 2.0))
+
+    objs = pw_dump()
+    if objs:
+        rate = 48000
+        quantum = 1024
+        for o in objs:
+            if o.get("type") == "PipeWire:Interface:Metadata" and (o.get("props") or {}).get("metadata.name") == "settings":
+                for m in o.get("metadata") or []:
+                    k = m.get("key")
+                    v = m.get("value")
+                    if k == "clock.rate":
+                        try:
+                            rate = int(v)
+                        except Exception:
+                            pass
+                    elif k == "clock.quantum":
+                        try:
+                            quantum = int(v)
+                        except Exception:
+                            pass
+
+        nodes = {}
+        for o in objs:
+            if o.get("type") == "PipeWire:Interface:Node":
+                info = o.get("info") or {}
+                name = (info.get("props") or {}).get("node.name")
+                if name:
+                    nodes[name] = o
+
+        lap_node = nodes.get(laptop_sink)
+        sub_node = nodes.get(echo_sink) if echo_sink else None
+        top_br = nodes.get("mbp_top_echo")
+        sub_br = nodes.get("echo_show_sub")
+
+        if top_br and sub_br and lap_node and sub_node:
+            lap_raw = input_lat_ms(lap_node, quantum, rate)
+            sub_raw = input_lat_ms(sub_node, quantum, rate)
+            if lap_raw is not None and sub_raw is not None:
+                lap_total = lap_raw + lap_off
+                sub_total = sub_raw + sub_off
+                diff = sub_total - lap_total
+                target_top = max(0.0, min(max_delay_ms, diff))
+                target_sub = max(0.0, min(max_delay_ms, -diff))
+                target_lap_proc_ns = int(round((lap_off + target_top) * 1_000_000.0))
+                target_sub_proc_ns = int(round((sub_off + target_sub) * 1_000_000.0))
+
+                if (
+                    first_apply
+                    or abs(target_top - last_top) >= deadband
+                    or abs(target_sub - last_sub) >= deadband
+                    or abs(lap_off - last_lap_off) >= 0.05
+                    or abs(sub_off - last_sub_off) >= 0.05
+                ):
+                    s_top = f"{target_top / 1000.0:.6f}"
+                    s_sub = f"{target_sub / 1000.0:.6f}"
+                    top_id = top_br["id"]
+                    sub_id = sub_br["id"]
+                    set_param(top_id, "Props", f"{{ params = [ \"top_delayL:Delay (s)\" {s_top} \"top_delayR:Delay (s)\" {s_top} ] }}")
+                    set_param(sub_id, "Props", f"{{ params = [ \"sub_delayL:Delay (s)\" {s_sub} \"sub_delayR:Delay (s)\" {s_sub} ] }}")
+                    set_param(top_id, "ProcessLatency", f"{{ ns = {target_lap_proc_ns} }}")
+                    set_param(sub_id, "ProcessLatency", f"{{ ns = {target_sub_proc_ns} }}")
+
+                    av_ms = max(lap_total, sub_total)
+                    write_live(lap_raw, sub_raw, target_top, target_sub, av_ms)
+
+                    first_apply = False
+                    last_top = target_top
+                    last_sub = target_sub
+                    last_lap_off = lap_off
+                    last_sub_off = sub_off
+
+    end_t = time.monotonic() + interval
+    while running and time.monotonic() < end_t:
+        time.sleep(min(0.1, max(0.0, end_t - time.monotonic())))
+' "$pw_pid" "$STATE_FILE" "$SYNC_LIVE_FILE" "$SYNC_LOG_FILE" >/dev/null 2>&1 &
+    printf '%s\n' "$!" >"$SYNC_PID_FILE"
 }
 
 apply_branch_offsets() {
@@ -1480,6 +1771,18 @@ else:
     if comb_state != "running":
         print("  Note: PipeWire updates upstream lip-sync latency once an audio/video stream plays")
 ' "${LAPTOP_SINK:-$DEFAULT_LAPTOP_SINK}" "${ECHO_SINK:-}" "${LAPTOP_OFFSET_MS:-0.0}" "${SUB_OFFSET_MS:-0.0}" "${DELAY_MS:-0.0}"
+    if [[ "${AUTO_SYNC:-0}" -eq 1 ]]; then
+        if is_sync_running; then
+            echo "Sync Loop:  RUNNING (PID $(cat "$SYNC_PID_FILE"), interval=${SYNC_INTERVAL:-1.0}s, deadband=${SYNC_DEADBAND_MS:-2.0}ms)"
+        else
+            echo "Sync Loop:  STOPPED (interval=${SYNC_INTERVAL:-1.0}s, deadband=${SYNC_DEADBAND_MS:-2.0}ms)"
+        fi
+        if [[ -f "$SYNC_LIVE_FILE" ]]; then
+            # shellcheck disable=SC1090
+            source "$SYNC_LIVE_FILE"
+            echo "  Applied:  top_delay=${SYNC_TOP_DELAY_MS:-0} ms  sub_delay=${SYNC_SUB_DELAY_MS:-0} ms  av_sync=${SYNC_AV_MS:-0} ms  (at ${SYNC_UPDATED_AT:-?})"
+        fi
+    fi
 }
 
 cmd_latency() {
@@ -1549,16 +1852,22 @@ cmd_offset_laptop() {
     is_running || die "Echo Show 2.1 pipeline is not running"
     load_state
     LAPTOP_OFFSET_MS="$1"
-
-    local top_id laptop_ns
-    top_id="$(find_node_id "mbp_top_echo")"
-    [[ -n "$top_id" ]] || die "mbp_top_echo node not found"
-    laptop_ns="$(ms_to_ns "$LAPTOP_OFFSET_MS")"
-
-    pw-cli set-param "$top_id" ProcessLatency "{ ns = $laptop_ns }" >/dev/null
     save_state
-    echo "Updated laptop ProcessLatency offset to $LAPTOP_OFFSET_MS ms (${laptop_ns} ns)"
-    sleep 0.1
+
+    if [[ "${AUTO_SYNC:-0}" -eq 1 ]]; then
+        local wait_s
+        wait_s="$(python3 -c 'import sys; print(f"{min(1.5, float(sys.argv[1]) + 0.3):.2f}")' "${SYNC_INTERVAL:-1.0}")"
+        echo "Updated laptop offset to $LAPTOP_OFFSET_MS ms (sync loop recomputing)"
+        sleep "$wait_s"
+    else
+        local top_id laptop_ns
+        top_id="$(find_node_id "mbp_top_echo")"
+        [[ -n "$top_id" ]] || die "mbp_top_echo node not found"
+        laptop_ns="$(ms_to_ns "$LAPTOP_OFFSET_MS")"
+        pw-cli set-param "$top_id" ProcessLatency "{ ns = $laptop_ns }" >/dev/null
+        echo "Updated laptop ProcessLatency offset to $LAPTOP_OFFSET_MS ms (${laptop_ns} ns)"
+        sleep 0.1
+    fi
     print_latency_once
 }
 
@@ -1568,16 +1877,22 @@ cmd_offset_sub() {
     is_running || die "Echo Show 2.1 pipeline is not running"
     load_state
     SUB_OFFSET_MS="$1"
-
-    local sub_id sub_ns
-    sub_id="$(find_node_id "echo_show_sub")"
-    [[ -n "$sub_id" ]] || die "echo_show_sub node not found"
-    sub_ns="$(ms_to_ns "$SUB_OFFSET_MS")"
-
-    pw-cli set-param "$sub_id" ProcessLatency "{ ns = $sub_ns }" >/dev/null
     save_state
-    echo "Updated sub ProcessLatency offset to $SUB_OFFSET_MS ms (${sub_ns} ns)"
-    sleep 0.1
+
+    if [[ "${AUTO_SYNC:-0}" -eq 1 ]]; then
+        local wait_s
+        wait_s="$(python3 -c 'import sys; print(f"{min(1.5, float(sys.argv[1]) + 0.3):.2f}")' "${SYNC_INTERVAL:-1.0}")"
+        echo "Updated sub offset to $SUB_OFFSET_MS ms (sync loop recomputing)"
+        sleep "$wait_s"
+    else
+        local sub_id sub_ns
+        sub_id="$(find_node_id "echo_show_sub")"
+        [[ -n "$sub_id" ]] || die "echo_show_sub node not found"
+        sub_ns="$(ms_to_ns "$SUB_OFFSET_MS")"
+        pw-cli set-param "$sub_id" ProcessLatency "{ ns = $sub_ns }" >/dev/null
+        echo "Updated sub ProcessLatency offset to $SUB_OFFSET_MS ms (${sub_ns} ns)"
+        sleep 0.1
+    fi
     print_latency_once
 }
 
