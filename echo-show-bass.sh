@@ -21,6 +21,7 @@ SYNC_LIVE_FILE="$STATE_DIR/sync_live.env"
 DEFAULT_FALLBACK_TARGET="bluez_output.7C_D5_66_36_ED_F4.1"
 DEFAULT_LAPTOP_SINK="audio_effect.t2-151-speakers"
 DEFAULT_JACK_ALSA_PATH="hw:Audio,2"
+DEFAULT_MIC_SOURCE="audio_effect.t2-151-mic"
 
 usage() {
     cat <<'EOF'
@@ -34,6 +35,7 @@ Usage:
   echo-show-bass.sh latency [--watch [sec]]
   echo-show-bass.sh offset-laptop <ms>
   echo-show-bass.sh offset-sub <ms>
+  echo-show-bass.sh calibrate [--pairs N] [--mic <node.name>] [--volume <0.1-1.0>] [--dry-run]
 
 Options (for on/start):
   --mode <crossover|spillover>   Routing topology (default: crossover)
@@ -47,6 +49,7 @@ Options (for on/start):
   --no-auto-sync                 Disable continuous sync loop; use PipeWire combine.latency-compensate
   --sync-interval <sec>          Auto-sync poll interval in seconds (default: 1.0)
   --sync-deadband <ms>           Minimum latency change in ms before updating delay (default: 2.0)
+  --calibrate                    Run mic-based alternating-pop delay calibration right after starting
   --invert                       Invert subwoofer polarity
   --synth                        Enable Bankstown sub-bass harmonic synth (25 Hz -> hp)
   --threshold <dB>               Spillover compressor threshold in dB (default: -16.0)
@@ -66,6 +69,8 @@ Examples:
   ./echo-show-bass.sh on --jack --mode spillover --threshold -16 --lp 150
   ./echo-show-bass.sh on --mode crossover --hp 60 --lp 150 --gain 3.0 --delay 45
   ./echo-show-bass.sh on --mode spillover --threshold -18 --synth --gain 2.5
+  ./echo-show-bass.sh on --mode spillover --hp 30 --lp 600 --auto-sync --calibrate
+  ./echo-show-bass.sh calibrate
   ./echo-show-bass.sh gain 4.5
   ./echo-show-bass.sh delay 60
   ./echo-show-bass.sh offset-sub 40
@@ -923,6 +928,7 @@ cmd_on() {
     ECHO_SINK=""
     LAPTOP_SINK="$DEFAULT_LAPTOP_SINK"
     DRY_RUN="0"
+    CALIBRATE="0"
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -957,6 +963,8 @@ cmd_on() {
             --sync-deadband)
                 [[ $# -ge 2 ]] || die "--sync-deadband requires a value"
                 SYNC_DEADBAND_MS="$2"; shift 2 ;;
+            --calibrate)
+                CALIBRATE="1"; shift ;;
             --invert)
                 POLARITY="-1"; shift ;;
             --synth)
@@ -1297,6 +1305,11 @@ if not math.isfinite(db) or db < 0:
     fi
     echo ""
     print_latency_once || true
+    if [[ "$CALIBRATE" -eq 1 ]]; then
+        echo ""
+        sleep 0.3
+        cmd_calibrate
+    fi
 }
 
 cmd_status() {
@@ -1494,18 +1507,6 @@ def input_lat_ms(node, quantum, rate):
             return 0.5 * (lo + hi)
     return None
 
-def node_lv2_rate_ms(node, rate):
-    if not node:
-        return 0.0
-    params = (node.get("info") or {}).get("params") or {}
-    plist = params.get("ProcessLatency") or []
-    if not plist:
-        return 0.0
-    e = plist[0]
-    q = float(e.get("quantum", 0.0))
-    r = float(e.get("rate", 0.0))
-    return (q * 0.0 + r / rate) * 1000.0
-
 def write_live(lap_raw, sub_raw, lap_total, sub_total, top_d, sub_d, av_ms):
     ts = time.strftime("%H:%M:%S")
     tmp = live_path + ".tmp"
@@ -1593,15 +1594,18 @@ while running:
                 if echo_sink.startswith("bluez_output.") and sub_raw < 1.0:
                     pass
                 else:
-                    top_lv2_ms = node_lv2_rate_ms(top_br, rate)
-                    sub_lv2_ms = node_lv2_rate_ms(sub_br, rate)
+                    # echo_show_sub always terminates in sub_lim (fastLookaheadLimiter = 5.0 ms lookahead)
+                    sub_lim_samples = int(round(0.005 * rate))
+                    top_lv2_ms = 0.0
+                    sub_lv2_ms = 5.0
                     lap_total = lap_raw + top_lv2_ms + lap_off
                     sub_total = sub_raw + sub_lv2_ms + sub_off
                     diff = sub_total - lap_total
                     target_top = max(0.0, min(max_delay_ms, diff))
                     target_sub = max(0.0, min(max_delay_ms, -diff))
-                    target_lap_proc_ns = int(round((lap_off + target_top) * 1_000_000.0))
-                    target_sub_proc_ns = int(round((sub_off + target_sub) * 1_000_000.0))
+                    top_proc_samples = int(round((lap_off + target_top) / 1000.0 * rate))
+                    sub_proc_samples = sub_lim_samples + int(round(target_sub / 1000.0 * rate))
+                    sub_off_ns = int(round(sub_off * 1_000_000.0))
 
                     if (
                         first_apply
@@ -1616,8 +1620,8 @@ while running:
                         sub_id = sub_br["id"]
                         set_param(top_id, "Props", f"{{ params = [ \"top_delayL:Delay (s)\" {s_top} \"top_delayR:Delay (s)\" {s_top} ] }}")
                         set_param(sub_id, "Props", f"{{ params = [ \"sub_delayL:Delay (s)\" {s_sub} \"sub_delayR:Delay (s)\" {s_sub} ] }}")
-                        set_param(top_id, "ProcessLatency", f"{{ ns = {target_lap_proc_ns} }}")
-                        set_param(sub_id, "ProcessLatency", f"{{ ns = {target_sub_proc_ns} }}")
+                        set_param(top_id, "ProcessLatency", f"{{ rate = {top_proc_samples} ns = 0 }}")
+                        set_param(sub_id, "ProcessLatency", f"{{ rate = {sub_proc_samples} ns = {sub_off_ns} }}")
 
                         av_ms = max(lap_total, sub_total)
                         write_live(lap_raw, sub_raw, lap_total, sub_total, target_top, target_sub, av_ms)
@@ -1780,6 +1784,33 @@ if lap_off_cfg < 1.0:
 if sub_name:
     print(f"Sub ({sub_name}):")
     print(f"  Endpoint:   state={node_state(sub_node)}  raw_reported={fmt_range(sub_raw)}")
+    if sub_name.startswith("bluez_output."):
+        import re, subprocess
+        m = re.match(r"bluez_output\.([0-9A-Fa-f_]{17})\.", sub_name)
+        if m:
+            mac = m.group(1).upper()
+            try:
+                tree = subprocess.run(
+                    ["busctl", "tree", "org.bluez"],
+                    capture_output=True, text=True, timeout=1.0
+                ).stdout
+                seps = sorted(set(re.findall(rf"/org/bluez/hci\d+/dev_{mac}/sep\d+", tree)))
+                dr_vals = []
+                for sep in seps:
+                    p = subprocess.run(
+                        ["busctl", "get-property", "org.bluez", sep, "org.bluez.MediaEndpoint1", "DelayReporting"],
+                        capture_output=True, text=True, timeout=1.0
+                    )
+                    out = (p.stdout or "").strip()
+                    if p.returncode == 0 and out.startswith("b "):
+                        dr_vals.append(out.split()[1] == "true")
+                if dr_vals:
+                    if any(dr_vals):
+                        print("  AVDTP Delay: supported (DelayReporting=true)")
+                    else:
+                        print("  AVDTP Delay: unsupported (DelayReporting=false; static host estimate — run \x27./echo-show-bass.sh calibrate\x27)")
+            except Exception:
+                pass
 else:
     print("Sub (none detected):")
     print("  Endpoint:   not connected")
@@ -1977,6 +2008,623 @@ cmd_polarity() {
     echo "Flipped Echo Show polarity to $POLARITY (gain=$GAIN_DB dB, linear=$signed_lin)"
 }
 
+cmd_calibrate() {
+    local pairs=3 mic_target="$DEFAULT_MIC_SOURCE" vol="1.0" dry_run=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --pairs)
+                [[ $# -ge 2 ]] || die "--pairs requires a value"
+                pairs="$2"; shift 2 ;;
+            --mic)
+                [[ $# -ge 2 ]] || die "--mic requires a value"
+                mic_target="$2"; shift 2 ;;
+            --volume)
+                [[ $# -ge 2 ]] || die "--volume requires a value"
+                vol="$2"; shift 2 ;;
+            --dry-run)
+                dry_run=1; shift ;;
+            -h|--help)
+                usage; exit 0 ;;
+            *)
+                die "Unknown option for calibrate: $1" ;;
+        esac
+    done
+
+    is_running || die "Echo Show 2.1 pipeline is not running (start it first with '$0 on ...')"
+    have python3 || die "python3 is required"
+    have pw-play || die "pw-play is required"
+    have pw-record || die "pw-record is required"
+    have wpctl || die "wpctl is required"
+    have pw-cli || die "pw-cli is required"
+    have pw-dump || die "pw-dump is required"
+    have jq || die "jq is required"
+
+    python3 -c 'import numpy' >/dev/null 2>&1 || die "python3 numpy is required for acoustic calibration"
+    python3 -c '
+import math, sys
+p = int(sys.argv[1])
+v = float(sys.argv[2])
+if p < 1 or p > 7:
+    sys.exit(1)
+if not math.isfinite(v) or v < 0.1 or v > 1.0:
+    sys.exit(2)
+' "$pairs" "$vol" || die "Invalid --pairs '$pairs' (1..7) or --volume '$vol' (0.1..1.0)"
+
+    load_state
+    local master_id top_id sub_id mic_id
+    master_id="$(find_node_id "mbp_echo_21")"
+    top_id="$(find_node_id "mbp_top_echo")"
+    sub_id="$(find_node_id "echo_show_sub")"
+    [[ -n "$master_id" ]] || die "mbp_echo_21 node not found"
+    [[ -n "$top_id" ]] || die "mbp_top_echo node not found"
+    [[ -n "$sub_id" ]] || die "echo_show_sub node not found"
+
+    mic_id="$(find_node_id "$mic_target")"
+    if [[ -z "$mic_id" ]]; then
+        local fallback_mic
+        fallback_mic="$(wpctl inspect @DEFAULT_AUDIO_SOURCE@ 2>/dev/null | awk -F'"' '/node\.name =/{print $2; exit}' || true)"
+        if [[ -n "$fallback_mic" ]]; then
+            echo "Warning: mic '$mic_target' not found; falling back to default source '$fallback_mic'" >&2
+            mic_target="$fallback_mic"
+            mic_id="$(find_node_id "$mic_target")"
+        fi
+    fi
+    [[ -n "$mic_id" ]] || die "Microphone source '$mic_target' not found in PipeWire (pass --mic <node.name>)"
+
+    local play_wav="/tmp/mbp-cal-play-$$.wav"
+    local rec_wav="/tmp/mbp-cal-rec-$$.wav"
+    local ref_npz="/tmp/mbp-cal-ref-$$.npz"
+    local snap_json="/tmp/mbp-cal-snap-$$.json"
+    local result_env="/tmp/mbp-cal-result-$$.env"
+
+    local was_sync=0 was_muted=0 prev_delay_ms="${DELAY_MS:-0.0}" prev_delay_s
+    local cal_applied=0 rec_pid=""
+    if [[ "${AUTO_SYNC:-0}" -eq 1 ]] && is_sync_running; then
+        was_sync=1
+    fi
+    prev_delay_s="$(ms_to_sec "$prev_delay_ms")"
+
+    local vol_line master_vol
+    vol_line="$(wpctl get-volume "$master_id" 2>/dev/null || true)"
+    if grep -qi "MUTED" <<<"$vol_line"; then
+        was_muted=1
+    fi
+    master_vol="$(awk '{print $2}' <<<"$vol_line")"
+    if [[ -n "$master_vol" ]]; then
+        python3 -c '
+import sys
+try:
+    if float(sys.argv[1]) < 0.15:
+        print(f"Warning: master volume is low ({float(sys.argv[1]):.2f}); calibration pops may have low SNR.", file=sys.stderr)
+except Exception:
+    pass
+' "$master_vol"
+    fi
+
+    _cal_cleanup() {
+        if [[ -n "$rec_pid" ]] && kill -0 "$rec_pid" 2>/dev/null; then
+            kill -INT "$rec_pid" 2>/dev/null || true
+            wait "$rec_pid" 2>/dev/null || true
+        fi
+        wpctl set-mute "$top_id" 0 >/dev/null 2>&1 || true
+        wpctl set-mute "$sub_id" 0 >/dev/null 2>&1 || true
+        wpctl set-mute "$master_id" "$was_muted" >/dev/null 2>&1 || true
+        if [[ "$cal_applied" -eq 0 ]]; then
+            if [[ "$was_sync" -eq 1 ]] && ! is_sync_running && is_running; then
+                start_sync_loop "$(cat "$PID_FILE")"
+            elif [[ "${AUTO_SYNC:-0}" -eq 0 ]]; then
+                pw-cli set-param "$top_id" Props "{ params = [ \"top_delayL:Delay (s)\" $prev_delay_s \"top_delayR:Delay (s)\" $prev_delay_s ] }" >/dev/null 2>&1 || true
+            fi
+        fi
+        rm -f "$play_wav" "$rec_wav" "$ref_npz" "$snap_json" "$result_env"
+    }
+    trap '_cal_cleanup' EXIT
+    trap '_cal_cleanup; trap - EXIT INT TERM; exit 130' INT TERM
+
+    local warmup_s="0.80" slot_s="1.00" tail_s="0.80" fs="48000"
+    if [[ "$was_sync" -eq 1 ]]; then
+        stop_sync_loop
+    fi
+    pw-cli set-param "$top_id" Props "{ params = [ \"top_delayL:Delay (s)\" 0.000000 \"top_delayR:Delay (s)\" 0.000000 ] }" >/dev/null 2>&1 || true
+    pw-cli set-param "$sub_id" Props "{ params = [ \"sub_delayL:Delay (s)\" 0.000000 \"sub_delayR:Delay (s)\" 0.000000 ] }" >/dev/null 2>&1 || true
+    if [[ "$was_muted" -eq 1 ]]; then
+        wpctl set-mute "$master_id" 0 >/dev/null 2>&1 || true
+    fi
+
+    echo "Calibrating acoustic delay: $pairs alternating pop pairs (mic=$mic_target, vol=$vol)..."
+
+    # Generate continuous 48 kHz stereo PCM WAV with alternating laptop & sub chirps
+    python3 - "$play_wav" "$ref_npz" "$fs" "$pairs" "$warmup_s" "$slot_s" "$tail_s" "$HP_HZ" "$LP_HZ" "$vol" <<'PY'
+import sys, wave
+import numpy as np
+
+play_wav, ref_npz = sys.argv[1], sys.argv[2]
+fs = int(sys.argv[3])
+pairs = int(sys.argv[4])
+warmup_s, slot_s, tail_s = float(sys.argv[5]), float(sys.argv[6]), float(sys.argv[7])
+hp_hz, lp_hz, vol = float(sys.argv[8]), float(sys.argv[9]), float(sys.argv[10])
+
+def make_chirp(dur_s, f0, f1, amp):
+    n = int(round(dur_s * fs))
+    t = np.arange(n, dtype=np.float64) / fs
+    if abs(f1 - f0) < 1e-6:
+        phase = 2.0 * np.pi * f0 * t
+    else:
+        k = (f1 / f0) ** (1.0 / dur_s)
+        phase = 2.0 * np.pi * f0 * (k ** t - 1.0) / np.log(k)
+    win = np.hanning(n)
+    return amp * np.sin(phase) * win
+
+lap_f0 = max(lp_hz * 1.2, 220.0)
+lap_f1 = min(max(lp_hz * 2.8, 700.0), 1800.0)
+if lap_f1 <= lap_f0 + 50.0:
+    lap_f1 = min(lap_f0 + 600.0, 2400.0)
+sub_f1 = max(95.0, min(lp_hz * 0.85, 320.0))
+sub_f0 = min(sub_f1 * 0.75, max(hp_hz * 1.2, 70.0))
+if sub_f0 < 35.0:
+    sub_f0 = min(sub_f1 * 0.75, 50.0)
+
+ref_lap = make_chirp(0.025, lap_f0, lap_f1, 0.25 * vol)
+ref_sub = make_chirp(0.030, sub_f0, sub_f1, 0.85 * vol)
+
+total_s = warmup_s + (2 * pairs) * slot_s + tail_s
+n_total = int(round(total_s * fs))
+rng = np.random.default_rng(42)
+# -72 dBFS quiet dither floor keeps ALSA and BlueZ A2DP awake without audible noise
+sig = rng.normal(0.0, 10.0 ** (-72.0 / 20.0), n_total)
+
+for k in range(pairs):
+    i_lap = int(round((warmup_s + (2 * k) * slot_s) * fs))
+    i_sub = int(round((warmup_s + (2 * k + 1) * slot_s) * fs))
+    sig[i_lap:i_lap + len(ref_lap)] += ref_lap
+    sig[i_sub:i_sub + len(ref_sub)] += ref_sub
+
+sig = np.clip(sig, -0.99, 0.99)
+pcm = (sig * 32767.0).astype("<i2")
+stereo = np.empty(n_total * 2, dtype="<i2")
+stereo[0::2] = pcm
+stereo[1::2] = pcm
+
+with wave.open(play_wav, "wb") as wf:
+    wf.setnchannels(2)
+    wf.setsampwidth(2)
+    wf.setframerate(fs)
+    wf.writeframes(stereo.tobytes())
+
+np.savez(
+    ref_npz,
+    ref_lap=ref_lap.astype(np.float64),
+    ref_sub=ref_sub.astype(np.float64),
+    fs=np.array([fs], dtype=np.int32),
+    lap_f0=np.array([lap_f0]),
+    lap_f1=np.array([lap_f1]),
+    sub_f0=np.array([sub_f0]),
+    sub_f1=np.array([sub_f1]),
+)
+print(f"  Pops:       laptop={lap_f0:.0f}-{lap_f1:.0f} Hz (25ms) | sub={sub_f0:.0f}-{sub_f1:.0f} Hz (30ms)")
+PY
+
+    # Record mono s32 (easy, reliable RIFF parsing with numpy)
+    pw-record --target "$mic_target" --rate "$fs" --channels 1 --format s32 "$rec_wav" >/dev/null 2>&1 &
+    rec_pid=$!
+    sleep 0.25
+    kill -0 "$rec_pid" 2>/dev/null || die "pw-record failed to start on source '$mic_target'"
+
+    # Play once while soloing laptop vs sub per slot & snapshotting live latencies
+    python3 - "$master_id" "$top_id" "$sub_id" "$LAPTOP_SINK" "$ECHO_SINK" "$pairs" "$warmup_s" "$slot_s" "$play_wav" "$snap_json" <<'PY'
+import json, subprocess, sys, time
+
+master_id, top_id, sub_id = sys.argv[1], sys.argv[2], sys.argv[3]
+lap_sink, sub_sink = sys.argv[4], sys.argv[5]
+pairs = int(sys.argv[6])
+warmup_s, slot_s = float(sys.argv[7]), float(sys.argv[8])
+play_wav, snap_json = sys.argv[9], sys.argv[10]
+
+def set_mute(nid, muted):
+    subprocess.run(
+        ["wpctl", "set-mute", str(nid), "1" if muted else "0"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+def sleep_until(target):
+    rem = target - time.monotonic()
+    if rem > 0:
+        time.sleep(rem)
+
+def snapshot_latencies():
+    snap = {"lap_raw": None, "sub_raw": None, "rate": 48000, "quantum": 1024}
+    try:
+        p = subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=2.0)
+        objs = json.loads(p.stdout)
+        rate, quantum = 48000, 1024
+        for o in objs:
+            if o.get("type") == "PipeWire:Interface:Metadata" and (o.get("props") or {}).get("metadata.name") == "settings":
+                for m in o.get("metadata") or []:
+                    if m.get("key") == "clock.rate":
+                        rate = int(m.get("value"))
+                    elif m.get("key") == "clock.quantum":
+                        quantum = int(m.get("value"))
+        snap["rate"] = rate
+        snap["quantum"] = quantum
+        for o in objs:
+            if o.get("type") != "PipeWire:Interface:Node":
+                continue
+            info = o.get("info") or {}
+            name = (info.get("props") or {}).get("node.name")
+            if name not in (lap_sink, sub_sink):
+                continue
+            for e in (info.get("params") or {}).get("Latency") or []:
+                if e.get("direction") == "Input":
+                    q_hi = float(e.get("maxQuantum", 0.0))
+                    r_hi = float(e.get("maxRate", 0.0))
+                    n_hi = float(e.get("maxNs", 0.0))
+                    q_lo = float(e.get("minQuantum", 0.0))
+                    r_lo = float(e.get("minRate", 0.0))
+                    n_lo = float(e.get("minNs", 0.0))
+                    lo = (q_lo * quantum / rate + r_lo / rate) * 1000.0 + n_lo / 1e6
+                    hi = (q_hi * quantum / rate + r_hi / rate) * 1000.0 + n_hi / 1e6
+                    val = 0.5 * (lo + hi)
+                    if name == lap_sink:
+                        snap["lap_raw"] = val
+                    elif name == sub_sink:
+                        snap["sub_raw"] = val
+    except Exception:
+        pass
+    return snap
+
+snap = {"lap_raw": None, "sub_raw": None, "rate": 48000, "quantum": 1024}
+try:
+    set_mute(sub_id, True)
+    set_mute(top_id, False)
+    time.sleep(0.05)
+
+    t0 = time.monotonic()
+    play_proc = subprocess.Popen(
+        ["pw-play", "--target", "mbp_echo_21", play_wav],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    snap_done = False
+    for k in range(pairs):
+        # Midpoint after laptop pop -> switch solo to sub
+        sleep_until(t0 + warmup_s + (2 * k + 0.5) * slot_s)
+        set_mute(top_id, True)
+        set_mute(sub_id, False)
+        if not snap_done and k == 0:
+            sleep_until(t0 + warmup_s + 1.5 * slot_s - 0.15)
+            snap = snapshot_latencies()
+            snap_done = True
+        if k < pairs - 1:
+            # Midpoint after sub pop -> switch solo back to laptop
+            sleep_until(t0 + warmup_s + (2 * k + 1.5) * slot_s)
+            set_mute(sub_id, True)
+            set_mute(top_id, False)
+    play_proc.wait(timeout=15)
+    time.sleep(0.20)
+finally:
+    set_mute(top_id, False)
+    set_mute(sub_id, False)
+    with open(snap_json, "w", encoding="utf-8") as f:
+        json.dump(snap, f)
+PY
+
+    if kill -0 "$rec_pid" 2>/dev/null; then
+        kill -INT "$rec_pid" 2>/dev/null || true
+        wait "$rec_pid" 2>/dev/null || true
+    fi
+    rec_pid=""
+
+    # Analyze recorded WAV using FFT matched-filter analytic envelopes
+    local analyze_rc=0
+    python3 - "$rec_wav" "$ref_npz" "$snap_json" "$pairs" "$slot_s" "$result_env" <<'PY' || analyze_rc=$?
+import json, struct, sys
+import numpy as np
+
+rec_wav, ref_npz, snap_json = sys.argv[1], sys.argv[2], sys.argv[3]
+pairs = int(sys.argv[4])
+slot_s = float(sys.argv[5])
+result_env = sys.argv[6]
+
+def read_wav_mono(path):
+    with open(path, "rb") as f:
+        raw = f.read()
+    if len(raw) < 44 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
+        raise ValueError(f"Invalid WAV file: {path}")
+    pos = 12
+    fmt_tag, nch, fs, bits = 1, 1, 48000, 16
+    pcm = b""
+    while pos + 8 <= len(raw):
+        cid = raw[pos:pos + 4]
+        csz = struct.unpack("<I", raw[pos + 4:pos + 8])[0]
+        body = raw[pos + 8:pos + 8 + csz]
+        if cid == b"fmt " and len(body) >= 16:
+            fmt_tag, nch, fs, _br, _ba, bits = struct.unpack("<HHIIHH", body[:16])
+        elif cid == b"data":
+            pcm = body
+            break
+        pos += 8 + csz + (csz & 1)
+    if not pcm:
+        raise ValueError(f"No data chunk in WAV file: {path}")
+    if fmt_tag == 3 and bits == 32:
+        arr = np.frombuffer(pcm, dtype="<f4").astype(np.float64)
+    elif fmt_tag == 1 and bits == 32:
+        arr = np.frombuffer(pcm, dtype="<i4").astype(np.float64) / 2147483648.0
+    elif fmt_tag == 1 and bits == 16:
+        arr = np.frombuffer(pcm, dtype="<i2").astype(np.float64) / 32768.0
+    else:
+        raise ValueError(f"Unsupported WAV format tag={fmt_tag} bits={bits}")
+    if nch > 1:
+        arr = arr.reshape(-1, nch)[:, 0]
+    return arr, int(fs)
+
+def matched_envelope(y, ref):
+    m = len(y)
+    ref_zm = ref - np.mean(ref)
+    n_fft = 1 << int(np.ceil(np.log2(max(2, m + len(ref_zm)))))
+    C = np.fft.rfft(y, n_fft) * np.conj(np.fft.rfft(ref_zm, n_fft))
+    H = np.zeros(n_fft, dtype=np.complex128)
+    n_r = len(C)
+    H[:n_r] = C
+    if n_fft % 2 == 0:
+        H[1:n_r - 1] *= 2.0
+    else:
+        H[1:n_r] *= 2.0
+    return np.abs(np.fft.ifft(H)[:m])
+
+def parabolic_peak(env, idx):
+    if idx <= 0 or idx >= len(env) - 1:
+        return float(idx), float(env[idx])
+    y0, y1, y2 = float(env[idx - 1]), float(env[idx]), float(env[idx + 1])
+    denom = y0 - 2.0 * y1 + y2
+    if abs(denom) < 1e-18:
+        return float(idx), y1
+    delta = 0.5 * (y0 - y2) / denom
+    delta = max(-0.5, min(0.5, delta))
+    val = y1 - 0.25 * (y0 - y2) * delta
+    return float(idx) + delta, val
+
+def compute_offsets(delta_ms, lap_raw, sub_raw, sub_lim_ms=5.0):
+    unreported = delta_ms - (sub_raw + sub_lim_ms - lap_raw)
+    if unreported >= 0.0:
+        return 0.0, round(unreported, 1), unreported
+    return round(-unreported, 1), 0.0, unreported
+
+def analyze_recording(y, fs, ref_lap, ref_sub, pairs, slot_s):
+    y = y - np.mean(y)
+    env_lap = matched_envelope(y, ref_lap)
+    env_sub = matched_envelope(y, ref_sub)
+    slot_n = int(round(slot_s * fs))
+    m = len(y)
+
+    # Lock onto first laptop pop via N-pair periodic comb sum
+    t_min = int(0.05 * fs)
+    t_max_limit = m - (2 * (pairs - 1)) * slot_n - int(0.10 * fs)
+    t_max = min(int(2.40 * fs), t_max_limit)
+    if t_max <= t_min:
+        raise ValueError("Recording too short to locate laptop calibration pops")
+
+    comb_len = t_max - t_min
+    comb_lap = np.zeros(comb_len, dtype=np.float64)
+    for k in range(pairs):
+        off = t_min + 2 * k * slot_n
+        comb_lap += env_lap[off:off + comb_len]
+    t_lap_0 = t_min + int(np.argmax(comb_lap))
+
+    # Refine each laptop pop within +/-25 ms
+    win_lap = int(0.025 * fs)
+    t_lap = []
+    lap_peaks = []
+    for k in range(pairs):
+        c = t_lap_0 + 2 * k * slot_n
+        lo = max(0, c - win_lap)
+        hi = min(m, c + win_lap + 1)
+        rel = int(np.argmax(env_lap[lo:hi]))
+        pk_i, pk_v = parabolic_peak(env_lap, lo + rel)
+        t_lap.append(pk_i)
+        lap_peaks.append(pk_v)
+
+    excl = int(0.060 * fs)
+    mask_lap = np.ones(m, dtype=bool)
+    for tl in t_lap:
+        mask_lap[max(0, int(tl) - excl):min(m, int(tl) + excl)] = False
+    floor_lap = float(np.median(env_lap[mask_lap])) if np.any(mask_lap) else 1e-12
+    floor_lap = max(floor_lap, 1e-12)
+    lap_snrs = [p / floor_lap for p in lap_peaks]
+
+    # Coherent comb sum for sub delay d in [-350 ms, +550 ms] around t_lap[k] + slot_n
+    d_lo = -int(0.350 * fs)
+    d_hi = int(0.550 * fs)
+    for tl in t_lap:
+        s0 = int(round(tl)) + slot_n
+        d_lo = max(d_lo, -s0)
+        d_hi = min(d_hi, m - 1 - s0)
+    if d_hi <= d_lo:
+        raise ValueError("Recording too short to search subwoofer arrival window")
+
+    comb_sub = np.zeros(d_hi - d_lo + 1, dtype=np.float64)
+    for tl in t_lap:
+        s0 = int(round(tl)) + slot_n
+        comb_sub += env_sub[s0 + d_lo:s0 + d_hi + 1]
+    d_comb = d_lo + int(np.argmax(comb_sub))
+
+    # Refine each sub arrival within +/-30 ms of d_comb
+    win_sub = int(0.030 * fs)
+    deltas_ms = []
+    sub_peaks = []
+    t_subs = []
+    for tl in t_lap:
+        s0 = tl + slot_n
+        lo = max(0, int(round(s0)) + d_comb - win_sub)
+        hi = min(m, int(round(s0)) + d_comb + win_sub + 1)
+        rel = int(np.argmax(env_sub[lo:hi]))
+        pk_i, pk_v = parabolic_peak(env_sub, lo + rel)
+        t_subs.append(pk_i)
+        sub_peaks.append(pk_v)
+        deltas_ms.append((pk_i - s0) / fs * 1000.0)
+
+    mask_sub = np.ones(m, dtype=bool)
+    for tl in t_lap:
+        mask_sub[max(0, int(tl) - excl):min(m, int(tl) + excl)] = False
+    for ts in t_subs:
+        mask_sub[max(0, int(ts) - excl):min(m, int(ts) + excl)] = False
+    floor_sub = float(np.median(env_sub[mask_sub])) if np.any(mask_sub) else 1e-12
+    floor_sub = max(floor_sub, 1e-12)
+    sub_snrs = [p / floor_sub for p in sub_peaks]
+
+    med_all = float(np.median(deltas_ms))
+    if pairs >= 2:
+        inliers = [d for d in deltas_ms if abs(d - med_all) <= 10.0]
+        req = max(1, pairs - 1)
+        ok_consistency = len(inliers) >= req
+    else:
+        inliers = deltas_ms
+        ok_consistency = True
+
+    delta_final = float(np.median(inliers)) if inliers else med_all
+    spread_ms = (max(inliers) - min(inliers)) if inliers else 0.0
+    lap_snr_med = float(np.median(lap_snrs))
+    sub_snr_med = float(np.median(sub_snrs))
+
+    return {
+        "deltas_ms": deltas_ms,
+        "lap_snrs": lap_snrs,
+        "sub_snrs": sub_snrs,
+        "lap_snr_med": lap_snr_med,
+        "sub_snr_med": sub_snr_med,
+        "delta_ms": delta_final,
+        "spread_ms": spread_ms,
+        "inliers": len(inliers),
+        "ok": (lap_snr_med >= 6.0 and sub_snr_med >= 4.0 and ok_consistency),
+    }
+
+y, fs = read_wav_mono(rec_wav)
+npz = np.load(ref_npz)
+res = analyze_recording(y, fs, npz["ref_lap"], npz["ref_sub"], pairs, slot_s)
+with open(snap_json, "r", encoding="utf-8") as f:
+    snap = json.load(f)
+
+print("Calibration measurements:")
+for i, (d, ls, ss) in enumerate(zip(res["deltas_ms"], res["lap_snrs"], res["sub_snrs"]), 1):
+    print(f"  Pair {i}:     {d:+.2f} ms  (lap_SNR={ls:.1f}x, sub_SNR={ss:.1f}x)")
+print(f"  Median:     {res['delta_ms']:+.2f} ms  (spread={res['spread_ms']:.2f} ms, inliers={res['inliers']}/{pairs})")
+
+if not res["ok"]:
+    reasons = []
+    if res["lap_snr_med"] < 6.0:
+        reasons.append(f"low laptop SNR ({res['lap_snr_med']:.1f}x < 6.0x)")
+    if res["sub_snr_med"] < 4.0:
+        reasons.append(f"low sub SNR ({res['sub_snr_med']:.1f}x < 4.0x)")
+    if res["inliers"] < max(1, pairs - 1):
+        reasons.append(f"inconsistent pairs ({res['inliers']}/{pairs} within +/-10 ms)")
+    print("Calibration rejected: " + ", ".join(reasons), file=sys.stderr)
+    print("Try raising volume slightly, reducing room noise, or passing --volume 1.0 --pairs 5.", file=sys.stderr)
+    sys.exit(2)
+
+lap_raw = snap.get("lap_raw")
+sub_raw = snap.get("sub_raw")
+lap_raw_s = "" if lap_raw is None else f"{lap_raw:.3f}"
+sub_raw_s = "" if sub_raw is None else f"{sub_raw:.3f}"
+with open(result_env, "w", encoding="utf-8") as f:
+    f.write(f"CAL_DELTA_MS={res['delta_ms']:.2f}\n")
+    f.write(f"CAL_SPREAD_MS={res['spread_ms']:.2f}\n")
+    f.write(f"CAL_LAP_RAW={lap_raw_s}\n")
+    f.write(f"CAL_SUB_RAW={sub_raw_s}\n")
+PY
+
+    if [[ "$analyze_rc" -ne 0 ]]; then
+        _cal_cleanup
+        trap - EXIT INT TERM
+        return "$analyze_rc"
+    fi
+
+    # shellcheck disable=SC1090
+    source "$result_env"
+    if [[ "$dry_run" -eq 1 ]]; then
+        echo "Dry run: measured ${CAL_DELTA_MS} ms (no offsets or delays changed)."
+        _cal_cleanup
+        trap - EXIT INT TERM
+        return 0
+    fi
+
+    if [[ "${AUTO_SYNC:-0}" -eq 1 ]]; then
+        local lap_raw="${CAL_LAP_RAW:-}" sub_raw="${CAL_SUB_RAW:-}"
+        if [[ -z "$lap_raw" || -z "$sub_raw" ]]; then
+            echo "Warning: live latency snapshot missing; querying pw-dump now." >&2
+            read -r lap_raw sub_raw < <(pw-dump 2>/dev/null | python3 -c '
+import json, sys
+ln, sn = sys.argv[1], sys.argv[2]
+objs = json.load(sys.stdin)
+rate, quantum = 48000, 1024
+for o in objs:
+    if o.get("type") == "PipeWire:Interface:Metadata" and (o.get("props") or {}).get("metadata.name") == "settings":
+        for m in o.get("metadata") or []:
+            if m.get("key") == "clock.rate": rate = int(m.get("value"))
+            elif m.get("key") == "clock.quantum": quantum = int(m.get("value"))
+lr, sr = 0.0, 0.0
+for o in objs:
+    if o.get("type") != "PipeWire:Interface:Node": continue
+    info = o.get("info") or {}
+    nm = (info.get("props") or {}).get("node.name")
+    if nm not in (ln, sn): continue
+    for e in (info.get("params") or {}).get("Latency") or []:
+        if e.get("direction") == "Input":
+            lo = (float(e.get("minQuantum",0))*quantum/rate + float(e.get("minRate",0))/rate)*1000.0 + float(e.get("minNs",0))/1e6
+            hi = (float(e.get("maxQuantum",0))*quantum/rate + float(e.get("maxRate",0))/rate)*1000.0 + float(e.get("maxNs",0))/1e6
+            if nm == ln: lr = 0.5*(lo+hi)
+            else: sr = 0.5*(lo+hi)
+print(f"{lr:.3f} {sr:.3f}")
+' "$LAPTOP_SINK" "$ECHO_SINK")
+        fi
+
+        local new_lap_off new_sub_off unrep
+        read -r new_lap_off new_sub_off unrep < <(python3 -c '
+import sys
+delta, lap_raw, sub_raw = float(sys.argv[1]), float(sys.argv[2]), float(sys.argv[3])
+unreported = delta - (sub_raw + 5.0 - lap_raw)
+if unreported >= 0.0:
+    print(f"0.0 {unreported:.1f} {unreported:+.1f}")
+else:
+    print(f"{-unreported:.1f} 0.0 {unreported:+.1f}")
+' "$CAL_DELTA_MS" "$lap_raw" "$sub_raw")
+
+        LAPTOP_OFFSET_MS="$new_lap_off"
+        SUB_OFFSET_MS="$new_sub_off"
+        save_state
+        cal_applied=1
+        echo "Applied auto-sync offsets (measured delta=${CAL_DELTA_MS} ms, unreported BT extra=${unrep} ms):"
+        echo "  laptop_offset=${LAPTOP_OFFSET_MS} ms | sub_offset=${SUB_OFFSET_MS} ms"
+        start_sync_loop "$(cat "$PID_FILE")"
+        sleep 0.6
+        print_latency_once || true
+    else
+        local apply_res
+        read -r apply_res < <(python3 -c 'import sys; print("pos" if float(sys.argv[1]) >= 0.0 else "neg")' "$CAL_DELTA_MS")
+        if [[ "$apply_res" == "pos" ]]; then
+            local delay_s
+            DELAY_MS="$(python3 -c 'import sys; print(f"{float(sys.argv[1]):.1f}")' "$CAL_DELTA_MS")"
+            delay_s="$(ms_to_sec "$DELAY_MS")"
+            pw-cli set-param "$top_id" Props "{ params = [ \"top_delayL:Delay (s)\" $delay_s \"top_delayR:Delay (s)\" $delay_s ] }" >/dev/null
+            save_state
+            cal_applied=1
+            echo "Applied manual laptop delay: ${DELAY_MS} ms (${delay_s}s)"
+            echo "Tip: restart with --auto-sync --calibrate to eliminate any wasted combine.latency-compensate delay on the sub."
+        else
+            local add_lap
+            add_lap="$(python3 -c 'import sys; print(f"{float(sys.argv[1]) - float(sys.argv[2]):.1f}")' "${LAPTOP_OFFSET_MS:-0.0}" "$CAL_DELTA_MS")"
+            DELAY_MS="0.0"
+            LAPTOP_OFFSET_MS="$add_lap"
+            pw-cli set-param "$top_id" Props "{ params = [ \"top_delayL:Delay (s)\" 0.000000 \"top_delayR:Delay (s)\" 0.000000 ] }" >/dev/null
+            apply_branch_offsets
+            save_state
+            cal_applied=1
+            echo "Sub is ahead of laptop by $(python3 -c 'import sys; print(f"{-float(sys.argv[1]):.1f}")' "$CAL_DELTA_MS") ms; cleared laptop delay and set laptop_offset=${LAPTOP_OFFSET_MS} ms."
+            echo "Tip: restart with --auto-sync to let the sync loop add symmetric delay on the sub branch."
+        fi
+    fi
+
+    _cal_cleanup
+    trap - EXIT INT TERM
+}
+
 main() {
     local subcmd="${1:-on}"
     case "$subcmd" in
@@ -2018,6 +2666,10 @@ main() {
         offset-sub)
             shift
             cmd_offset_sub "$@"
+            ;;
+        calibrate|cal)
+            shift
+            cmd_calibrate "$@"
             ;;
         *)
             die "Unknown command '$subcmd' (try --help)"
