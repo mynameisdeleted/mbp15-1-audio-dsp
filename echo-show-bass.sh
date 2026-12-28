@@ -1408,7 +1408,11 @@ if not math.isfinite(db) or db < 0:
     laptop_id="$(find_node_id "$LAPTOP_SINK")"
     echo_id="$(find_node_id "$ECHO_SINK")"
 
-    # Keep downstream physical/DSP sinks at unity so mbp_echo_21 owns master volume
+    # Keep internal branches and downstream physical/DSP sinks at unity so mbp_echo_21 owns master volume
+    wpctl set-mute "$top_node_id" 0 >/dev/null 2>&1 || true
+    wpctl set-volume "$top_node_id" 1.0 >/dev/null 2>&1 || true
+    wpctl set-mute "$sub_node_id" 0 >/dev/null 2>&1 || true
+    wpctl set-volume "$sub_node_id" 1.0 >/dev/null 2>&1 || true
     if [[ -n "$laptop_id" ]]; then
         wpctl set-mute "$laptop_id" 0 >/dev/null 2>&1 || true
         wpctl set-volume "$laptop_id" 1.0 >/dev/null 2>&1 || true
@@ -2290,10 +2294,12 @@ except Exception:
     trap '_cal_cleanup' EXIT
     trap '_cal_cleanup; trap - EXIT INT TERM; exit 130' INT TERM
 
-    local warmup_s="0.80" slot_s="1.00" tail_s="0.80" fs="48000"
+    local warmup_s="1.50" slot_s="1.00" tail_s="0.80" fs="48000"
     if [[ "$was_sync" -eq 1 ]]; then
         stop_sync_loop
     fi
+    wpctl set-volume "$top_id" 1.0 >/dev/null 2>&1 || true
+    wpctl set-volume "$sub_id" 1.0 >/dev/null 2>&1 || true
     pw-cli set-param "$top_id" Props "{ params = [ \"top_delayL:Delay (s)\" 0.000000 \"top_delayR:Delay (s)\" 0.000000 ] }" >/dev/null 2>&1 || true
     pw-cli set-param "$sub_id" Props "{ params = [ \"sub_delayL:Delay (s)\" 0.000000 \"sub_delayR:Delay (s)\" 0.000000 ] }" >/dev/null 2>&1 || true
     if [[ -n "$cal_spill_zero_params" ]]; then
@@ -2450,11 +2456,38 @@ try:
     set_mute(top_id, False)
     time.sleep(0.05)
 
-    t0 = time.monotonic()
     play_proc = subprocess.Popen(
         ["pw-play", "--target", "mbp_echo_21", play_wav],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
+
+    # Sync t0 to actual PipeWire stream activation so cold A2DP wake-up cannot shift mute windows
+    wait_start = time.monotonic()
+    master_running_at = None
+    is_bt = sub_sink.startswith("bluez_output.")
+    while time.monotonic() - wait_start < 5.0:
+        if play_proc.poll() is not None:
+            break
+        try:
+            p = subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=1.0)
+            objs = json.loads(p.stdout)
+            states = {}
+            for o in objs:
+                if o.get("type") == "PipeWire:Interface:Node":
+                    info = o.get("info") or {}
+                    nm = (info.get("props") or {}).get("node.name")
+                    if nm in ("mbp_echo_21", sub_sink):
+                        states[nm] = info.get("state")
+            if states.get("mbp_echo_21") == "running":
+                if master_running_at is None:
+                    master_running_at = time.monotonic()
+                if not is_bt or states.get(sub_sink) == "running" or (time.monotonic() - master_running_at) >= 0.3:
+                    break
+        except Exception:
+            pass
+        time.sleep(0.05)
+
+    t0 = time.monotonic()
     snap_done = False
     for k in range(pairs):
         # Midpoint after laptop pop -> switch solo to sub
@@ -2470,7 +2503,8 @@ try:
             sleep_until(t0 + warmup_s + (2 * k + 1.5) * slot_s)
             set_mute(sub_id, True)
             set_mute(top_id, False)
-    play_proc.wait(timeout=15)
+    wait_timeout = max(25.0, warmup_s + 2 * pairs * slot_s + 15.0)
+    play_proc.wait(timeout=wait_timeout)
     time.sleep(0.20)
 finally:
     set_mute(top_id, False)
@@ -2567,10 +2601,10 @@ def analyze_recording(y, fs, ref_lap, ref_sub, pairs, slot_s):
     slot_n = int(round(slot_s * fs))
     m = len(y)
 
-    # Lock onto first laptop pop via N-pair periodic comb sum
+    # Lock onto first laptop pop via N-pair periodic comb sum, leaving room for the final sub slot
     t_min = int(0.05 * fs)
-    t_max_limit = m - (2 * (pairs - 1)) * slot_n - int(0.10 * fs)
-    t_max = min(int(2.40 * fs), t_max_limit)
+    t_max_limit = m - (2 * pairs - 1) * slot_n - int(0.10 * fs)
+    t_max = t_max_limit
     if t_max <= t_min:
         raise ValueError("Recording too short to locate laptop calibration pops")
 
