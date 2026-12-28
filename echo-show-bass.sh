@@ -31,6 +31,7 @@ Usage:
   echo-show-bass.sh off|stop
   echo-show-bass.sh status
   echo-show-bass.sh gain <dB>
+  echo-show-bass.sh threshold <dB>
   echo-show-bass.sh delay <ms>
   echo-show-bass.sh polarity
   echo-show-bass.sh latency [--watch [sec]]
@@ -332,6 +333,38 @@ load_state() {
     source "$STATE_FILE"
 }
 
+spillover_rms_threshold() {
+    local thr_db="$1"
+    python3 -c '
+import sys
+thr = float(sys.argv[1])
+print(f"{min(1.0, max(0.001, 10.0 ** ((-14.0 + thr) / 20.0))):.6f}")
+' "$thr_db"
+}
+
+spillover_rms_node() {
+    local thr_db="$1" hp_hz="$2" lp_hz="$3"
+    local rms_al hp_f lp_f
+    rms_al="$(spillover_rms_threshold "$thr_db")"
+    hp_f="$(fmt_float "$hp_hz")"
+    lp_f="$(fmt_float "$lp_hz")"
+    cat <<EOF
+                    {
+                        type   = lv2
+                        plugin = "http://lsp-plug.in/plugins/lv2/compressor_stereo"
+                        name   = rms_lim
+                        control = {
+                            "enabled" = 1 "g_in" = 1.000000 "g_out" = 1.000000
+                            "ssplit" = 0 "sct" = 0 "scm" = 1 "sla" = 0.000000
+                            "shpm" = 2 "shpf" = $hp_f "slpm" = 2 "slpf" = $lp_f "cm" = 0
+                            "al" = $rms_al "at" = 250.000000 "rt" = 1000.000000
+                            "cr" = 4.000000 "kn" = 0.794328 "mk" = 1.000000
+                            "cdr" = 0.000000 "cwt" = 1.000000 "cdw" = 100.000000
+                        }
+                    }
+EOF
+}
+
 spillover_band_thresholds() {
     local thr_db="$1" lp_hz="$2"
     python3 -c '
@@ -342,13 +375,13 @@ std_splits = [40.0, 50.0, 60.0, 80.0, 120.0, 200.0, 500.0]
 splits = [f for f in std_splits if f < lp * 0.92][:6]
 splits.append(lp)
 def band_base_db(upper):
-    if upper <= 40.0: return -48.0
-    if upper <= 50.0: return -24.0
-    if upper <= 60.0: return -16.0
-    if upper <= 80.0: return -11.0
-    if upper <= 120.0: return -8.0
-    if upper <= 200.0: return -6.0
-    return -3.0
+    if upper <= 40.0: return -54.0
+    if upper <= 50.0: return -29.5
+    if upper <= 60.0: return -19.5
+    if upper <= 80.0: return -14.0
+    if upper <= 120.0: return -10.1
+    if upper <= 200.0: return -8.6
+    return -6.6
 als = []
 for i in range(8):
     if i < len(splits):
@@ -374,13 +407,13 @@ splits = [f for f in std_splits if f < lp * 0.92][:6]
 splits.append(lp)
 k = len(splits)
 def band_params(upper):
-    if upper <= 40.0: return (-48.0, 5.0, 100.0, 30.0)
-    if upper <= 50.0: return (-24.0, 6.0, 110.0, 30.0)
-    if upper <= 60.0: return (-16.0, 6.0, 100.0, 25.0)
-    if upper <= 80.0: return (-11.0, 5.0, 90.0, 20.0)
-    if upper <= 120.0: return (-8.0, 4.5, 80.0, 16.0)
-    if upper <= 200.0: return (-6.0, 4.0, 60.0, 10.0)
-    return (-3.0, 3.0, 40.0, 6.0)
+    if upper <= 40.0: return (-54.0, 5.0, 100.0, 30.0)
+    if upper <= 50.0: return (-29.5, 6.0, 110.0, 30.0)
+    if upper <= 60.0: return (-19.5, 6.0, 100.0, 25.0)
+    if upper <= 80.0: return (-14.0, 5.0, 90.0, 20.0)
+    if upper <= 120.0: return (-10.1, 4.5, 80.0, 16.0)
+    if upper <= 200.0: return (-8.6, 4.0, 60.0, 10.0)
+    return (-6.6, 3.0, 40.0, 6.0)
 lines = [
     "                    {",
     "                        type   = lv2",
@@ -416,16 +449,18 @@ print("\n".join(lines))
 }
 
 generate_config() {
-    local hp_f lp_f delay_s max_delay_s synth_floor gain_pos gain_neg spill_node spill_ref_node
+    local hp_f lp_f delay_s max_delay_s synth_floor gain_pos gain_neg spill_rms_node spill_node spill_ref_node
     hp_f="$(fmt_float "$HP_HZ")"
     lp_f="$(fmt_float "$LP_HZ")"
     delay_s="$(ms_to_sec "$DELAY_MS")"
     max_delay_s="$(ms_to_sec "${MAX_DELAY_MS:-10000}")"
     synth_floor="$(python3 -c 'import sys; hp=float(sys.argv[1]); print(f"{max(10.0, min(25.0, hp)):.6f}")' "$HP_HZ")"
     read -r gain_pos gain_neg < <(polarity_gains "$GAIN_DB" "$POLARITY")
+    spill_rms_node=""
     spill_node=""
     spill_ref_node=""
     if [[ "$MODE" == "spillover" ]]; then
+        spill_rms_node="$(spillover_rms_node "$THRESHOLD_DB" "$HP_HZ" "$LP_HZ")"
         spill_node="$(spillover_mb_node "$THRESHOLD_DB" "$LP_HZ" "spill_comp" 0)"
         spill_ref_node="$(spillover_mb_node "$THRESHOLD_DB" "$LP_HZ" "spill_ref" 1)"
     fi
@@ -454,17 +489,20 @@ EOF
         top_outputs='[ "top_delayL:Out" "top_delayR:Out" ]'
     else
         top_nodes=$(cat <<EOF
+$spill_rms_node
 $spill_node
                     { type = builtin label = delay name = top_delayL config = { "max-delay" = $max_delay_s "latency" = 0.000000 } control = { "Delay (s)" = $delay_s "Feedback" = 0.000000 "Feedforward" = 0.000000 } }
                     { type = builtin label = delay name = top_delayR config = { "max-delay" = $max_delay_s "latency" = 0.000000 } control = { "Delay (s)" = $delay_s "Feedback" = 0.000000 "Feedforward" = 0.000000 } }
 EOF
 )
         top_links=$(cat <<'EOF'
+                    { output = "rms_lim:out_l"    input = "spill_comp:in_l" }
+                    { output = "rms_lim:out_r"    input = "spill_comp:in_r" }
                     { output = "spill_comp:out_l" input = "top_delayL:In" }
                     { output = "spill_comp:out_r" input = "top_delayR:In" }
 EOF
 )
-        top_inputs='[ "spill_comp:in_l" "spill_comp:in_r" ]'
+        top_inputs='[ "rms_lim:in_l" "rms_lim:in_r" ]'
         top_outputs='[ "top_delayL:Out" "top_delayR:Out" ]'
     fi
 
@@ -599,6 +637,7 @@ EOF
                     { type = builtin label = copy        name = loL }
                     { type = builtin label = copy        name = loR }
 $spill_ref_node
+$spill_rms_node
 $spill_node
                     { type = builtin label = invert      name = invL }
                     { type = builtin label = invert      name = invR }
@@ -614,8 +653,10 @@ EOF
             spill_sub_base_links=$(cat <<'EOF'
                     { output = "loL:Out"          input = "spill_ref:in_l" }
                     { output = "loR:Out"          input = "spill_ref:in_r" }
-                    { output = "loL:Out"          input = "spill_comp:in_l" }
-                    { output = "loR:Out"          input = "spill_comp:in_r" }
+                    { output = "loL:Out"          input = "rms_lim:in_l" }
+                    { output = "loR:Out"          input = "rms_lim:in_r" }
+                    { output = "rms_lim:out_l"    input = "spill_comp:in_l" }
+                    { output = "rms_lim:out_r"    input = "spill_comp:in_r" }
                     { output = "spill_ref:out_l"  input = "diffL:In 1" }
                     { output = "spill_comp:out_l" input = "invL:In" }
                     { output = "invL:Out"         input = "diffL:In 2" }
@@ -773,6 +814,7 @@ EOF
                     { type = builtin label = copy        name = loL }
                     { type = builtin label = copy        name = loR }
 $spill_ref_node
+$spill_rms_node
 $spill_node
                     { type = builtin label = invert      name = invL }
                     { type = builtin label = invert      name = invR }
@@ -791,8 +833,10 @@ EOF
             spill_sub_base_links=$(cat <<'EOF'
                     { output = "loL:Out"          input = "spill_ref:in_l" }
                     { output = "loR:Out"          input = "spill_ref:in_r" }
-                    { output = "loL:Out"          input = "spill_comp:in_l" }
-                    { output = "loR:Out"          input = "spill_comp:in_r" }
+                    { output = "loL:Out"          input = "rms_lim:in_l" }
+                    { output = "loR:Out"          input = "rms_lim:in_r" }
+                    { output = "rms_lim:out_l"    input = "spill_comp:in_l" }
+                    { output = "rms_lim:out_r"    input = "spill_comp:in_r" }
                     { output = "spill_ref:out_l"  input = "diffL:In 1" }
                     { output = "spill_comp:out_l" input = "invL:In" }
                     { output = "invL:Out"         input = "diffL:In 2" }
@@ -1534,6 +1578,43 @@ cmd_gain() {
     echo "Updated Echo Show gain to $GAIN_DB dB (linear=$gain_lin, polarity=$POLARITY)"
 }
 
+cmd_threshold() {
+    [[ $# -ge 1 ]] || die "Usage: $0 threshold <dB>"
+    is_running || die "Echo Show 2.1 pipeline is not running"
+    load_state
+    [[ "$MODE" == "spillover" ]] || die "threshold only applies in --mode spillover (current mode: $MODE)"
+    python3 -c 'import math, sys; sys.exit(0 if math.isfinite(float(sys.argv[1])) else 1)' "$1" \
+        || die "Invalid threshold '$1' (must be a finite number in dB)"
+    THRESHOLD_DB="$1"
+
+    local top_id sub_id rms_al als=() params idx
+    top_id="$(find_node_id "mbp_top_echo")"
+    sub_id="$(find_node_id "echo_show_sub")"
+    [[ -n "$top_id" ]] || die "mbp_top_echo node not found"
+    [[ -n "$sub_id" ]] || die "echo_show_sub node not found"
+
+    rms_al="$(spillover_rms_threshold "$THRESHOLD_DB")"
+    read -r -a als < <(spillover_band_thresholds "$THRESHOLD_DB" "$LP_HZ")
+    params=" \"rms_lim:al\" $rms_al"
+    for idx in 0 1 2 3 4 5 6 7; do
+        params+=" \"spill_comp:al_${idx}\" ${als[$idx]}"
+    done
+
+    pw-cli set-param "$top_id" Props "{ params = [$params ] }" >/dev/null
+    pw-cli set-param "$sub_id" Props "{ params = [$params ] }" >/dev/null
+    save_state
+
+    python3 - "$THRESHOLD_DB" "$rms_al" "${als[@]}" <<'PY'
+import math, sys
+thr = float(sys.argv[1])
+rms_db = 20.0 * math.log10(float(sys.argv[2]))
+band_dbs = [20.0 * math.log10(float(v)) for v in sys.argv[3:]]
+print(f"Updated spillover threshold trim to {thr:+.1f} dB")
+print(f"  RMS limiter: {rms_db:.1f} dBFS (250 ms atk / 1000 ms rel, 4:1)")
+print("  Bands (dBFS): " + "  ".join(f"b{i}={d:.1f}" for i, d in enumerate(band_dbs)))
+PY
+}
+
 cmd_delay() {
     [[ $# -ge 1 ]] || die "Usage: $0 delay <ms>"
     is_running || die "Echo Show 2.1 pipeline is not running"
@@ -2262,9 +2343,12 @@ except Exception:
 ' "$master_vol"
     fi
 
-    local saved_al=() cal_spill_zero_params="" cal_spill_restore_params="" idx
+    local saved_al=() saved_rms_al="" cal_spill_zero_params="" cal_spill_restore_params="" idx
     if [[ "$MODE" == "spillover" ]]; then
+        saved_rms_al="$(spillover_rms_threshold "$THRESHOLD_DB")"
         read -r -a saved_al < <(spillover_band_thresholds "$THRESHOLD_DB" "$LP_HZ")
+        cal_spill_zero_params=" \"rms_lim:al\" 0.001000"
+        cal_spill_restore_params=" \"rms_lim:al\" $saved_rms_al"
         for idx in 0 1 2 3 4 5 6 7; do
             cal_spill_zero_params+=" \"spill_comp:al_${idx}\" 0.001000"
             cal_spill_restore_params+=" \"spill_comp:al_${idx}\" ${saved_al[$idx]}"
@@ -2853,6 +2937,10 @@ main() {
         gain)
             shift
             cmd_gain "$@"
+            ;;
+        threshold|thr)
+            shift
+            cmd_threshold "$@"
             ;;
         delay)
             shift
