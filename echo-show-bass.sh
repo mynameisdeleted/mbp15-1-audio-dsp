@@ -22,6 +22,7 @@ DEFAULT_FALLBACK_TARGET="bluez_output.7C_D5_66_36_ED_F4.1"
 DEFAULT_LAPTOP_SINK="audio_effect.t2-151-speakers"
 DEFAULT_JACK_ALSA_PATH="hw:Audio,2"
 DEFAULT_MIC_SOURCE="audio_effect.t2-151-mic"
+WP_CLOCK_RULE_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/wireplumber/wireplumber.conf.d/52-t2-alsa-clock-priority.conf"
 
 usage() {
     cat <<'EOF'
@@ -216,6 +217,75 @@ restore_card_profile() {
             wpctl set-profile "$card_id" "$prev_idx" >/dev/null 2>&1 || true
         fi
         rm -f "$PREV_PROFILE_FILE"
+    fi
+}
+
+ensure_alsa_clock_priority() {
+    if [[ -f "$WP_CLOCK_RULE_FILE" ]] \
+        && grep -q 'priority\.driver = 2000' "$WP_CLOCK_RULE_FILE" 2>/dev/null \
+        && grep -q 'monitor\.bluez\.rules' "$WP_CLOCK_RULE_FILE" 2>/dev/null; then
+        return 0
+    fi
+
+    mkdir -p "$(dirname "$WP_CLOCK_RULE_FILE")"
+    cat >"$WP_CLOCK_RULE_FILE" <<'EOF'
+# Keep the hardware ALSA crystal DAC as PipeWire's master clock driver
+# instead of letting Bluetooth A2DP (default priority.driver = 1010) drive
+# the internal speakers and cause adaptive-resampler pitch bend under CPU load.
+
+monitor.alsa.rules = [
+  {
+    matches = [
+      {
+        api.alsa.card.name = "Apple T2 Audio"
+        api.alsa.pcm.stream = "playback"
+      }
+    ]
+    actions = {
+      update-props = {
+        priority.driver = 2000
+      }
+    }
+  }
+]
+
+monitor.bluez.rules = [
+  {
+    matches = [
+      { node.name = "~bluez_output.*" }
+    ]
+    actions = {
+      update-props = {
+        priority.driver = 900
+      }
+    }
+  }
+]
+EOF
+
+    if have systemctl; then
+        echo "Installed WirePlumber ALSA clock priority rule ($WP_CLOCK_RULE_FILE); reloading WirePlumber..."
+        systemctl --user reset-failed wireplumber 2>/dev/null || true
+        systemctl --user restart wireplumber
+
+        local i
+        for ((i = 0; i < 60; i++)); do
+            if have pw-dump && have jq && [[ -n "$(find_node_id "$LAPTOP_SINK")" ]]; then
+                break
+            fi
+            sleep 0.1
+        done
+
+        if [[ "${JACK:-0}" -eq 0 ]] && have pw-dump && have jq; then
+            for ((i = 0; i < 30; i++)); do
+                if pw-dump 2>/dev/null | jq -e 'any(.[]; .type == "PipeWire:Interface:Node" and ((.info.props["node.name"] // "") | startswith("bluez_output.")))' >/dev/null 2>&1; then
+                    break
+                fi
+                sleep 0.1
+            done
+        fi
+    else
+        echo "Installed WirePlumber ALSA clock priority rule ($WP_CLOCK_RULE_FILE); restart WirePlumber to apply."
     fi
 }
 
@@ -1062,6 +1132,8 @@ if not math.isfinite(db) or db < 0:
                 is_muted=1
             fi
         fi
+
+        ensure_alsa_clock_priority
     fi
 
     if [[ "$JACK" -eq 1 ]]; then
