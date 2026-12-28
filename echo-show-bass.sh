@@ -36,7 +36,7 @@ Usage:
   echo-show-bass.sh latency [--watch [sec]]
   echo-show-bass.sh offset-laptop <ms>
   echo-show-bass.sh offset-sub <ms>
-  echo-show-bass.sh calibrate [--pairs N] [--mic <node.name>] [--volume <0.1-1.0>] [--dry-run]
+  echo-show-bass.sh calibrate [--pairs N] [--mic <node.name>] [--volume <0.05-1.0>] [--dry-run]
 
 Options (for on/start):
   --mode <crossover|spillover>   Routing topology (default: crossover)
@@ -51,9 +51,12 @@ Options (for on/start):
   --sync-interval <sec>          Auto-sync poll interval in seconds (default: 1.0)
   --sync-deadband <ms>           Minimum latency change in ms before updating delay (default: 2.0)
   --calibrate                    Run mic-based alternating-pop delay calibration right after starting
+  --pairs <1..15>                Number of calibration pop pairs (default: 3; for calibrate or on --calibrate)
+  --volume <0.05..1.0>           Calibration pop amplitude scale (default: 1.0; for calibrate or on --calibrate)
+  --mic <node.name>              Calibration mic source (default: audio_effect.t2-151-mic; for calibrate or on --calibrate)
   --invert                       Invert subwoofer polarity
   --synth                        Enable Bankstown sub-bass harmonic synth (25 Hz -> hp)
-  --threshold <dB>               Spillover compressor threshold in dB (default: -16.0)
+  --threshold <dB>               Spillover saturation headroom trim in dB (default: 0.0; negative spills earlier, positive keeps more on laptop)
   --jack                         Output bass over headphone jack (hw:Audio,2) + laptop speakers
   --jack-device <alsa_path>      Override ALSA PCM path for --jack (default: hw:Audio,2)
   --mono                         Mix both subwoofer channels to a 50/50 L+R mono sum (default for BT)
@@ -121,6 +124,16 @@ db_to_lin() {
 
 signed_gain_lin() {
     python3 -c 'import sys; db=float(sys.argv[1]); pol=int(sys.argv[2]); print(f"{pol*(10.0**(db/20.0)):.6f}")' "$1" "$2"
+}
+
+polarity_gains() {
+    local db="$1" pol="$2" g
+    g="$(db_to_lin "$db")"
+    if [[ "$pol" == "-1" ]]; then
+        echo "0.000000 $g"
+    else
+        echo "$g 0.000000"
+    fi
 }
 
 is_running() {
@@ -319,15 +332,103 @@ load_state() {
     source "$STATE_FILE"
 }
 
+spillover_band_thresholds() {
+    local thr_db="$1" lp_hz="$2"
+    python3 -c '
+import sys
+thr = float(sys.argv[1])
+lp = float(sys.argv[2])
+std_splits = [40.0, 50.0, 60.0, 80.0, 120.0, 200.0, 500.0]
+splits = [f for f in std_splits if f < lp * 0.92][:6]
+splits.append(lp)
+def band_base_db(upper):
+    if upper <= 40.0: return -48.0
+    if upper <= 50.0: return -24.0
+    if upper <= 60.0: return -16.0
+    if upper <= 80.0: return -11.0
+    if upper <= 120.0: return -8.0
+    if upper <= 200.0: return -6.0
+    return -3.0
+als = []
+for i in range(8):
+    if i < len(splits):
+        b = band_base_db(splits[i])
+        v = min(1.0, max(0.001, 10.0 ** ((b + thr) / 20.0)))
+    else:
+        v = 1.0
+    als.append(v)
+print(" ".join(f"{v:.6f}" for v in als))
+' "$thr_db" "$lp_hz"
+}
+
+spillover_mb_node() {
+    local thr_db="$1" lp_hz="$2" node_name="$3" is_ref="$4"
+    python3 -c '
+import sys
+thr = float(sys.argv[1])
+lp = float(sys.argv[2])
+name = sys.argv[3]
+is_ref = (sys.argv[4] == "1")
+std_splits = [40.0, 50.0, 60.0, 80.0, 120.0, 200.0, 500.0]
+splits = [f for f in std_splits if f < lp * 0.92][:6]
+splits.append(lp)
+k = len(splits)
+def band_params(upper):
+    if upper <= 40.0: return (-48.0, 5.0, 100.0, 30.0)
+    if upper <= 50.0: return (-24.0, 6.0, 110.0, 30.0)
+    if upper <= 60.0: return (-16.0, 6.0, 100.0, 25.0)
+    if upper <= 80.0: return (-11.0, 5.0, 90.0, 20.0)
+    if upper <= 120.0: return (-8.0, 4.5, 80.0, 16.0)
+    if upper <= 200.0: return (-6.0, 4.0, 60.0, 10.0)
+    return (-3.0, 3.0, 40.0, 6.0)
+lines = [
+    "                    {",
+    "                        type   = lv2",
+    "                        plugin = \"http://lsp-plug.in/plugins/lv2/mb_compressor_stereo\"",
+    f"                        name   = {name}",
+    "                        control = {",
+    "                            \"enabled\" = 1 \"mode\" = 0 \"envb\" = 0 \"ssplit\" = 0",
+    "                            \"g_in\" = 1.000000 \"g_out\" = 1.000000 \"g_dry\" = 0.000000 \"g_wet\" = 1.000000 \"drywet\" = 100.000000",
+]
+for j in range(1, 8):
+    if j <= k:
+        lines.append(f"                            \"cbe_{j}\" = 1 \"sf_{j}\" = {splits[j - 1]:.6f}")
+    else:
+        lines.append(f"                            \"cbe_{j}\" = 0")
+for i in range(8):
+    if i < k:
+        if is_ref:
+            lines.append(f"                            \"ce_{i}\" = 1 \"cm_{i}\" = 0 \"scm_{i}\" = 0 \"sla_{i}\" = 0.000000 \"al_{i}\" = 1.000000 \"at_{i}\" = 5.000000 \"rt_{i}\" = 100.000000 \"cr_{i}\" = 1.000000 \"kn_{i}\" = 1.000000 \"mk_{i}\" = 1.000000")
+        else:
+            b, at, rt, cr = band_params(splits[i])
+            al = min(1.0, max(0.001, 10.0 ** ((b + thr) / 20.0)))
+            lines.append(f"                            \"ce_{i}\" = 1 \"cm_{i}\" = 0 \"scm_{i}\" = 0 \"sla_{i}\" = 0.000000 \"al_{i}\" = {al:.6f} \"at_{i}\" = {at:.6f} \"rt_{i}\" = {rt:.6f} \"cr_{i}\" = {cr:.6f} \"kn_{i}\" = 0.794328 \"mk_{i}\" = 1.000000")
+    elif i == k:
+        lines.append(f"                            \"ce_{i}\" = 1 \"cm_{i}\" = 0 \"scm_{i}\" = 0 \"sla_{i}\" = 0.000000 \"al_{i}\" = 1.000000 \"at_{i}\" = 5.000000 \"rt_{i}\" = 100.000000 \"cr_{i}\" = 1.000000 \"kn_{i}\" = 1.000000 \"mk_{i}\" = 1.000000")
+    else:
+        lines.append(f"                            \"ce_{i}\" = 0 \"cm_{i}\" = 0 \"scm_{i}\" = 0 \"sla_{i}\" = 0.000000 \"al_{i}\" = 1.000000 \"at_{i}\" = 5.000000 \"rt_{i}\" = 100.000000 \"cr_{i}\" = 1.000000 \"kn_{i}\" = 1.000000 \"mk_{i}\" = 1.000000")
+lines.extend([
+    "                        }",
+    "                    }",
+])
+print("\n".join(lines))
+' "$thr_db" "$lp_hz" "$node_name" "$is_ref"
+}
+
 generate_config() {
-    local hp_f lp_f delay_s max_delay_s synth_floor thr_lin gain_signed
+    local hp_f lp_f delay_s max_delay_s synth_floor gain_pos gain_neg spill_node spill_ref_node
     hp_f="$(fmt_float "$HP_HZ")"
     lp_f="$(fmt_float "$LP_HZ")"
     delay_s="$(ms_to_sec "$DELAY_MS")"
     max_delay_s="$(ms_to_sec "${MAX_DELAY_MS:-10000}")"
     synth_floor="$(python3 -c 'import sys; hp=float(sys.argv[1]); print(f"{max(10.0, min(25.0, hp)):.6f}")' "$HP_HZ")"
-    thr_lin="$(db_to_lin "$THRESHOLD_DB")"
-    gain_signed="$(signed_gain_lin "$GAIN_DB" "$POLARITY")"
+    read -r gain_pos gain_neg < <(polarity_gains "$GAIN_DB" "$POLARITY")
+    spill_node=""
+    spill_ref_node=""
+    if [[ "$MODE" == "spillover" ]]; then
+        spill_node="$(spillover_mb_node "$THRESHOLD_DB" "$LP_HZ" "spill_comp" 0)"
+        spill_ref_node="$(spillover_mb_node "$THRESHOLD_DB" "$LP_HZ" "spill_ref" 1)"
+    fi
 
     local top_nodes top_links top_inputs top_outputs
     local sub_nodes sub_links sub_inputs sub_outputs
@@ -353,64 +454,30 @@ EOF
         top_outputs='[ "top_delayL:Out" "top_delayR:Out" ]'
     else
         top_nodes=$(cat <<EOF
-                    { type = builtin label = copy name = inL }
-                    { type = builtin label = copy name = inR }
-                    { type = builtin label = bq_highpass name = hpfL1 control = { "Freq" = $lp_f "Q" = 0.707100 } }
-                    { type = builtin label = bq_highpass name = hpfL2 control = { "Freq" = $lp_f "Q" = 0.707100 } }
-                    { type = builtin label = bq_highpass name = hpfR1 control = { "Freq" = $lp_f "Q" = 0.707100 } }
-                    { type = builtin label = bq_highpass name = hpfR2 control = { "Freq" = $lp_f "Q" = 0.707100 } }
-                    { type = builtin label = bq_lowpass  name = lpfL1 control = { "Freq" = $lp_f "Q" = 0.707100 } }
-                    { type = builtin label = bq_lowpass  name = lpfL2 control = { "Freq" = $lp_f "Q" = 0.707100 } }
-                    { type = builtin label = bq_lowpass  name = lpfR1 control = { "Freq" = $lp_f "Q" = 0.707100 } }
-                    { type = builtin label = bq_lowpass  name = lpfR2 control = { "Freq" = $lp_f "Q" = 0.707100 } }
-                    {
-                        type   = lv2
-                        plugin = "http://lsp-plug.in/plugins/lv2/compressor_stereo"
-                        name   = spill_comp
-                        control = {
-                            "enabled" = 1 "g_in" = 1.000000 "g_out" = 1.000000
-                            "ssplit" = 0 "sct" = 0 "scm" = 1 "sla" = 0.000000
-                            "shpm" = 2 "shpf" = $hp_f "cm" = 0
-                            "al" = $thr_lin "at" = 10.000000 "rt" = 100.000000
-                            "cr" = 20.000000 "kn" = 0.350000 "mk" = 1.000000
-                            "cdr" = 0.000000 "cwt" = 1.000000 "cdw" = 100.000000
-                        }
-                    }
-                    { type = builtin label = mixer name = sumL control = { "Gain 1" = 1.000000 "Gain 2" = 1.000000 } }
-                    { type = builtin label = mixer name = sumR control = { "Gain 1" = 1.000000 "Gain 2" = 1.000000 } }
+$spill_node
                     { type = builtin label = delay name = top_delayL config = { "max-delay" = $max_delay_s "latency" = 0.000000 } control = { "Delay (s)" = $delay_s "Feedback" = 0.000000 "Feedforward" = 0.000000 } }
                     { type = builtin label = delay name = top_delayR config = { "max-delay" = $max_delay_s "latency" = 0.000000 } control = { "Delay (s)" = $delay_s "Feedback" = 0.000000 "Feedforward" = 0.000000 } }
 EOF
 )
         top_links=$(cat <<'EOF'
-                    { output = "inL:Out" input = "hpfL1:In" }
-                    { output = "inR:Out" input = "hpfR1:In" }
-                    { output = "hpfL1:Out" input = "hpfL2:In" }
-                    { output = "hpfR1:Out" input = "hpfR2:In" }
-                    { output = "hpfL2:Out" input = "sumL:In 1" }
-                    { output = "hpfR2:Out" input = "sumR:In 1" }
-                    { output = "inL:Out" input = "lpfL1:In" }
-                    { output = "inR:Out" input = "lpfR1:In" }
-                    { output = "lpfL1:Out" input = "lpfL2:In" }
-                    { output = "lpfR1:Out" input = "lpfR2:In" }
-                    { output = "lpfL2:Out" input = "spill_comp:in_l" }
-                    { output = "lpfR2:Out" input = "spill_comp:in_r" }
-                    { output = "spill_comp:out_l" input = "sumL:In 2" }
-                    { output = "spill_comp:out_r" input = "sumR:In 2" }
-                    { output = "sumL:Out" input = "top_delayL:In" }
-                    { output = "sumR:Out" input = "top_delayR:In" }
+                    { output = "spill_comp:out_l" input = "top_delayL:In" }
+                    { output = "spill_comp:out_r" input = "top_delayR:In" }
 EOF
 )
-        top_inputs='[ "inL:In" "inR:In" ]'
+        top_inputs='[ "spill_comp:in_l" "spill_comp:in_r" ]'
         top_outputs='[ "top_delayL:Out" "top_delayR:Out" ]'
     fi
 
     local sub_tail_nodes sub_tail_links
     sub_tail_nodes=$(cat <<EOF
-                    { type = builtin label = mixer name = sub_gainL control = { "Gain 1" = $gain_signed } }
-                    { type = builtin label = mixer name = sub_gainR control = { "Gain 1" = $gain_signed } }
-                    { type = builtin label = delay name = sub_delayL config = { "max-delay" = $max_delay_s "latency" = 0.000000 } control = { "Delay (s)" = 0.000000 "Feedback" = 0.000000 "Feedforward" = 0.000000 } }
-                    { type = builtin label = delay name = sub_delayR config = { "max-delay" = $max_delay_s "latency" = 0.000000 } control = { "Delay (s)" = 0.000000 "Feedback" = 0.000000 "Feedforward" = 0.000000 } }
+                    { type = builtin label = copy   name = sub_preL }
+                    { type = builtin label = copy   name = sub_preR }
+                    { type = builtin label = invert name = sub_invL }
+                    { type = builtin label = invert name = sub_invR }
+                    { type = builtin label = mixer  name = sub_gainL control = { "Gain 1" = $gain_pos "Gain 2" = $gain_neg } }
+                    { type = builtin label = mixer  name = sub_gainR control = { "Gain 1" = $gain_pos "Gain 2" = $gain_neg } }
+                    { type = builtin label = delay  name = sub_delayL config = { "max-delay" = $max_delay_s "latency" = 0.000000 } control = { "Delay (s)" = 0.000000 "Feedback" = 0.000000 "Feedforward" = 0.000000 } }
+                    { type = builtin label = delay  name = sub_delayR config = { "max-delay" = $max_delay_s "latency" = 0.000000 } control = { "Delay (s)" = 0.000000 "Feedback" = 0.000000 "Feedforward" = 0.000000 } }
                     {
                         type   = lv2
                         plugin = "http://plugin.org.uk/swh-plugins/fastLookaheadLimiter"
@@ -420,6 +487,12 @@ EOF
 EOF
 )
     sub_tail_links=$(cat <<'EOF'
+                    { output = "sub_preL:Out"   input = "sub_gainL:In 1" }
+                    { output = "sub_preL:Out"   input = "sub_invL:In" }
+                    { output = "sub_invL:Out"   input = "sub_gainL:In 2" }
+                    { output = "sub_preR:Out"   input = "sub_gainR:In 1" }
+                    { output = "sub_preR:Out"   input = "sub_invR:In" }
+                    { output = "sub_invR:Out"   input = "sub_gainR:In 2" }
                     { output = "sub_gainL:Out"  input = "sub_delayL:In" }
                     { output = "sub_gainR:Out"  input = "sub_delayR:In" }
                     { output = "sub_delayL:Out" input = "sub_lim:in_1" }
@@ -436,8 +509,8 @@ $sub_tail_nodes
 EOF
 )
         sub_tail_links=$(cat <<EOF
-                    { output = "sub_split:Out" input = "sub_gainL:In 1" }
-                    { output = "sub_split:Out" input = "sub_gainR:In 1" }
+                    { output = "sub_split:Out" input = "sub_preL:In" }
+                    { output = "sub_split:Out" input = "sub_preR:In" }
 $sub_tail_links
 EOF
 )
@@ -523,27 +596,14 @@ EOF
         else
             local spill_sub_base_nodes spill_sub_base_links
             spill_sub_base_nodes=$(cat <<EOF
-                    { type = builtin label = bq_lowpass  name = lpfL1 control = { "Freq" = $lp_f "Q" = 0.707100 } }
-                    { type = builtin label = bq_lowpass  name = lpfL2 control = { "Freq" = $lp_f "Q" = 0.707100 } }
-                    { type = builtin label = bq_lowpass  name = lpfR1 control = { "Freq" = $lp_f "Q" = 0.707100 } }
-                    { type = builtin label = bq_lowpass  name = lpfR2 control = { "Freq" = $lp_f "Q" = 0.707100 } }
                     { type = builtin label = copy        name = loL }
                     { type = builtin label = copy        name = loR }
-                    {
-                        type   = lv2
-                        plugin = "http://lsp-plug.in/plugins/lv2/compressor_stereo"
-                        name   = spill_comp
-                        control = {
-                            "enabled" = 1 "g_in" = 1.000000 "g_out" = 1.000000
-                            "ssplit" = 0 "sct" = 0 "scm" = 1 "sla" = 0.000000
-                            "shpm" = 2 "shpf" = $hp_f "cm" = 0
-                            "al" = $thr_lin "at" = 10.000000 "rt" = 100.000000
-                            "cr" = 20.000000 "kn" = 0.350000 "mk" = 1.000000
-                            "cdr" = 0.000000 "cwt" = 1.000000 "cdw" = 100.000000
-                        }
-                    }
-                    { type = builtin label = mixer       name = diffL    control = { "Gain 1" = 1.000000 "Gain 2" = -1.000000 } }
-                    { type = builtin label = mixer       name = diffR    control = { "Gain 1" = 1.000000 "Gain 2" = -1.000000 } }
+$spill_ref_node
+$spill_node
+                    { type = builtin label = invert      name = invL }
+                    { type = builtin label = invert      name = invR }
+                    { type = builtin label = mixer       name = diffL    control = { "Gain 1" = 1.000000 "Gain 2" = 1.000000 } }
+                    { type = builtin label = mixer       name = diffR    control = { "Gain 1" = 1.000000 "Gain 2" = 1.000000 } }
                     { type = builtin label = mixer       name = mono_sum control = { "Gain 1" = 0.500000 "Gain 2" = 0.500000 } }
                     { type = builtin label = bq_highpass name = sub_hp1  control = { "Freq" = $hp_f "Q" = 0.707100 } }
                     { type = builtin label = bq_highpass name = sub_hp2  control = { "Freq" = $hp_f "Q" = 0.707100 } }
@@ -552,16 +612,16 @@ EOF
 EOF
 )
             spill_sub_base_links=$(cat <<'EOF'
-                    { output = "lpfL1:Out"        input = "lpfL2:In" }
-                    { output = "lpfR1:Out"        input = "lpfR2:In" }
-                    { output = "lpfL2:Out"        input = "loL:In" }
-                    { output = "lpfR2:Out"        input = "loR:In" }
+                    { output = "loL:Out"          input = "spill_ref:in_l" }
+                    { output = "loR:Out"          input = "spill_ref:in_r" }
                     { output = "loL:Out"          input = "spill_comp:in_l" }
                     { output = "loR:Out"          input = "spill_comp:in_r" }
-                    { output = "loL:Out"          input = "diffL:In 1" }
-                    { output = "spill_comp:out_l" input = "diffL:In 2" }
-                    { output = "loR:Out"          input = "diffR:In 1" }
-                    { output = "spill_comp:out_r" input = "diffR:In 2" }
+                    { output = "spill_ref:out_l"  input = "diffL:In 1" }
+                    { output = "spill_comp:out_l" input = "invL:In" }
+                    { output = "invL:Out"         input = "diffL:In 2" }
+                    { output = "spill_ref:out_r"  input = "diffR:In 1" }
+                    { output = "spill_comp:out_r" input = "invR:In" }
+                    { output = "invR:Out"         input = "diffR:In 2" }
                     { output = "diffL:Out"        input = "mono_sum:In 1" }
                     { output = "diffR:Out"        input = "mono_sum:In 2" }
                     { output = "mono_sum:Out"     input = "sub_hp1:In" }
@@ -601,7 +661,7 @@ $sub_tail_links
 EOF
 )
             fi
-            sub_inputs='[ "lpfL1:In" "lpfR1:In" ]'
+            sub_inputs='[ "loL:In" "loR:In" ]'
         fi
     else
         if [[ "$SYNTH" -eq 1 ]]; then
@@ -639,8 +699,8 @@ EOF
                     { output = "echo_synth:out_r"   input = "synth_cleanR1:In" }
                     { output = "synth_cleanR1:Out"  input = "synth_cleanR2:In" }
                     { output = "synth_cleanR2:Out"  input = "sub_recombineR:In 2" }
-                    { output = "sub_recombineL:Out" input = "sub_gainL:In 1" }
-                    { output = "sub_recombineR:Out" input = "sub_gainR:In 1" }
+                    { output = "sub_recombineL:Out" input = "sub_preL:In" }
+                    { output = "sub_recombineR:Out" input = "sub_preR:In" }
 EOF
 )
         fi
@@ -663,11 +723,11 @@ EOF
                     { output = "sub_hpL1:Out" input = "sub_hpL2:In" }
                     { output = "sub_hpL2:Out" input = "sub_lpL1:In" }
                     { output = "sub_lpL1:Out" input = "sub_lpL2:In" }
-                    { output = "sub_lpL2:Out" input = "sub_gainL:In 1" }
+                    { output = "sub_lpL2:Out" input = "sub_preL:In" }
                     { output = "sub_hpR1:Out" input = "sub_hpR2:In" }
                     { output = "sub_hpR2:Out" input = "sub_lpR1:In" }
                     { output = "sub_lpR1:Out" input = "sub_lpR2:In" }
-                    { output = "sub_lpR2:Out" input = "sub_gainR:In 1" }
+                    { output = "sub_lpR2:Out" input = "sub_preR:In" }
 $sub_tail_links
 EOF
 )
@@ -710,27 +770,14 @@ EOF
         else
             local spill_sub_base_nodes spill_sub_base_links
             spill_sub_base_nodes=$(cat <<EOF
-                    { type = builtin label = bq_lowpass  name = lpfL1 control = { "Freq" = $lp_f "Q" = 0.707100 } }
-                    { type = builtin label = bq_lowpass  name = lpfL2 control = { "Freq" = $lp_f "Q" = 0.707100 } }
-                    { type = builtin label = bq_lowpass  name = lpfR1 control = { "Freq" = $lp_f "Q" = 0.707100 } }
-                    { type = builtin label = bq_lowpass  name = lpfR2 control = { "Freq" = $lp_f "Q" = 0.707100 } }
                     { type = builtin label = copy        name = loL }
                     { type = builtin label = copy        name = loR }
-                    {
-                        type   = lv2
-                        plugin = "http://lsp-plug.in/plugins/lv2/compressor_stereo"
-                        name   = spill_comp
-                        control = {
-                            "enabled" = 1 "g_in" = 1.000000 "g_out" = 1.000000
-                            "ssplit" = 0 "sct" = 0 "scm" = 1 "sla" = 0.000000
-                            "shpm" = 2 "shpf" = $hp_f "cm" = 0
-                            "al" = $thr_lin "at" = 10.000000 "rt" = 100.000000
-                            "cr" = 20.000000 "kn" = 0.350000 "mk" = 1.000000
-                            "cdr" = 0.000000 "cwt" = 1.000000 "cdw" = 100.000000
-                        }
-                    }
-                    { type = builtin label = mixer       name = diffL    control = { "Gain 1" = 1.000000 "Gain 2" = -1.000000 } }
-                    { type = builtin label = mixer       name = diffR    control = { "Gain 1" = 1.000000 "Gain 2" = -1.000000 } }
+$spill_ref_node
+$spill_node
+                    { type = builtin label = invert      name = invL }
+                    { type = builtin label = invert      name = invR }
+                    { type = builtin label = mixer       name = diffL    control = { "Gain 1" = 1.000000 "Gain 2" = 1.000000 } }
+                    { type = builtin label = mixer       name = diffR    control = { "Gain 1" = 1.000000 "Gain 2" = 1.000000 } }
                     { type = builtin label = bq_highpass name = sub_hpL1 control = { "Freq" = $hp_f "Q" = 0.707100 } }
                     { type = builtin label = bq_highpass name = sub_hpL2 control = { "Freq" = $hp_f "Q" = 0.707100 } }
                     { type = builtin label = bq_highpass name = sub_hpR1 control = { "Freq" = $hp_f "Q" = 0.707100 } }
@@ -742,16 +789,16 @@ EOF
 EOF
 )
             spill_sub_base_links=$(cat <<'EOF'
-                    { output = "lpfL1:Out"        input = "lpfL2:In" }
-                    { output = "lpfR1:Out"        input = "lpfR2:In" }
-                    { output = "lpfL2:Out"        input = "loL:In" }
-                    { output = "lpfR2:Out"        input = "loR:In" }
+                    { output = "loL:Out"          input = "spill_ref:in_l" }
+                    { output = "loR:Out"          input = "spill_ref:in_r" }
                     { output = "loL:Out"          input = "spill_comp:in_l" }
                     { output = "loR:Out"          input = "spill_comp:in_r" }
-                    { output = "loL:Out"          input = "diffL:In 1" }
-                    { output = "spill_comp:out_l" input = "diffL:In 2" }
-                    { output = "loR:Out"          input = "diffR:In 1" }
-                    { output = "spill_comp:out_r" input = "diffR:In 2" }
+                    { output = "spill_ref:out_l"  input = "diffL:In 1" }
+                    { output = "spill_comp:out_l" input = "invL:In" }
+                    { output = "invL:Out"         input = "diffL:In 2" }
+                    { output = "spill_ref:out_r"  input = "diffR:In 1" }
+                    { output = "spill_comp:out_r" input = "invR:In" }
+                    { output = "invR:Out"         input = "diffR:In 2" }
                     { output = "diffL:Out"        input = "sub_hpL1:In" }
                     { output = "sub_hpL1:Out"     input = "sub_hpL2:In" }
                     { output = "sub_hpL2:Out"     input = "sub_lpL1:In" }
@@ -770,8 +817,8 @@ EOF
 )
                 sub_links=$(cat <<EOF
 $spill_sub_base_links
-                    { output = "sub_lpL2:Out" input = "sub_gainL:In 1" }
-                    { output = "sub_lpR2:Out" input = "sub_gainR:In 1" }
+                    { output = "sub_lpL2:Out" input = "sub_preL:In" }
+                    { output = "sub_lpR2:Out" input = "sub_preR:In" }
 $sub_tail_links
 EOF
 )
@@ -793,7 +840,7 @@ $sub_tail_links
 EOF
 )
             fi
-            sub_inputs='[ "lpfL1:In" "lpfR1:In" ]'
+            sub_inputs='[ "loL:In" "loR:In" ]'
         fi
     fi
 
@@ -990,7 +1037,7 @@ cmd_on() {
     SYNC_DEADBAND_MS="2.0"
     POLARITY="1"
     SYNTH="0"
-    THRESHOLD_DB="-16.0"
+    THRESHOLD_DB="0.0"
     JACK="0"
     MONO="1"
     MONO_SET="0"
@@ -999,6 +1046,9 @@ cmd_on() {
     LAPTOP_SINK="$DEFAULT_LAPTOP_SINK"
     DRY_RUN="0"
     CALIBRATE="0"
+    CAL_PAIRS=""
+    CAL_VOLUME=""
+    CAL_MIC=""
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -1035,6 +1085,21 @@ cmd_on() {
                 SYNC_DEADBAND_MS="$2"; shift 2 ;;
             --calibrate)
                 CALIBRATE="1"; shift ;;
+            --pairs)
+                [[ $# -ge 2 ]] || die "--pairs requires a value"
+                CAL_PAIRS="$2"; shift 2 ;;
+            --pairs=*)
+                CAL_PAIRS="${1#*=}"; shift ;;
+            --volume)
+                [[ $# -ge 2 ]] || die "--volume requires a value"
+                CAL_VOLUME="$2"; shift 2 ;;
+            --volume=*)
+                CAL_VOLUME="${1#*=}"; shift ;;
+            --mic)
+                [[ $# -ge 2 ]] || die "--mic requires a value"
+                CAL_MIC="$2"; shift 2 ;;
+            --mic=*)
+                CAL_MIC="${1#*=}"; shift ;;
             --invert)
                 POLARITY="-1"; shift ;;
             --synth)
@@ -1107,6 +1172,14 @@ if not math.isfinite(iv) or iv <= 0:
 if not math.isfinite(db) or db < 0:
     sys.exit(2)
 ' "$SYNC_INTERVAL" "$SYNC_DEADBAND_MS" || die "Invalid --sync-interval '$SYNC_INTERVAL' (>0s) or --sync-deadband '$SYNC_DEADBAND_MS' (>=0ms)"
+    if [[ -n "$CAL_PAIRS" ]]; then
+        python3 -c 'import sys; p=int(sys.argv[1]); sys.exit(0 if 1 <= p <= 15 else 1)' "$CAL_PAIRS" \
+            || die "Invalid --pairs '$CAL_PAIRS' (expected integer 1..15)"
+    fi
+    if [[ -n "$CAL_VOLUME" ]]; then
+        python3 -c 'import math, sys; v=float(sys.argv[1]); sys.exit(0 if math.isfinite(v) and 0.05 <= v <= 1.0 else 1)' "$CAL_VOLUME" \
+            || die "Invalid --volume '$CAL_VOLUME' (expected 0.05..1.0)"
+    fi
     mkdir -p "$STATE_DIR"
 
     # Capture current default sink & volume before any card-profile switch
@@ -1380,7 +1453,11 @@ if not math.isfinite(db) or db < 0:
     if [[ "$CALIBRATE" -eq 1 ]]; then
         echo ""
         sleep 0.3
-        cmd_calibrate
+        local cal_args=()
+        [[ -n "$CAL_PAIRS" ]] && cal_args+=(--pairs "$CAL_PAIRS")
+        [[ -n "$CAL_VOLUME" ]] && cal_args+=(--volume "$CAL_VOLUME")
+        [[ -n "$CAL_MIC" ]] && cal_args+=(--mic "$CAL_MIC")
+        cmd_calibrate "${cal_args[@]}"
     fi
 }
 
@@ -1442,14 +1519,15 @@ cmd_gain() {
     load_state
     GAIN_DB="$1"
 
-    local sub_id signed_lin
+    local sub_id gain_pos gain_neg gain_lin
     sub_id="$(find_node_id "echo_show_sub")"
     [[ -n "$sub_id" ]] || die "echo_show_sub node not found"
-    signed_lin="$(signed_gain_lin "$GAIN_DB" "$POLARITY")"
+    read -r gain_pos gain_neg < <(polarity_gains "$GAIN_DB" "$POLARITY")
+    gain_lin="$(db_to_lin "$GAIN_DB")"
 
-    pw-cli set-param "$sub_id" Props "{ params = [ \"sub_gainL:Gain 1\" $signed_lin \"sub_gainR:Gain 1\" $signed_lin ] }" >/dev/null
+    pw-cli set-param "$sub_id" Props "{ params = [ \"sub_gainL:Gain 1\" $gain_pos \"sub_gainL:Gain 2\" $gain_neg \"sub_gainR:Gain 1\" $gain_pos \"sub_gainR:Gain 2\" $gain_neg ] }" >/dev/null
     save_state
-    echo "Updated Echo Show gain to $GAIN_DB dB (linear=$signed_lin, polarity=$POLARITY)"
+    echo "Updated Echo Show gain to $GAIN_DB dB (linear=$gain_lin, polarity=$POLARITY)"
 }
 
 cmd_delay() {
@@ -2070,14 +2148,15 @@ cmd_polarity() {
         POLARITY="1"
     fi
 
-    local sub_id signed_lin
+    local sub_id gain_pos gain_neg gain_lin
     sub_id="$(find_node_id "echo_show_sub")"
     [[ -n "$sub_id" ]] || die "echo_show_sub node not found"
-    signed_lin="$(signed_gain_lin "$GAIN_DB" "$POLARITY")"
+    read -r gain_pos gain_neg < <(polarity_gains "$GAIN_DB" "$POLARITY")
+    gain_lin="$(db_to_lin "$GAIN_DB")"
 
-    pw-cli set-param "$sub_id" Props "{ params = [ \"sub_gainL:Gain 1\" $signed_lin \"sub_gainR:Gain 1\" $signed_lin ] }" >/dev/null
+    pw-cli set-param "$sub_id" Props "{ params = [ \"sub_gainL:Gain 1\" $gain_pos \"sub_gainL:Gain 2\" $gain_neg \"sub_gainR:Gain 1\" $gain_pos \"sub_gainR:Gain 2\" $gain_neg ] }" >/dev/null
     save_state
-    echo "Flipped Echo Show polarity to $POLARITY (gain=$GAIN_DB dB, linear=$signed_lin)"
+    echo "Flipped Echo Show polarity to $POLARITY (gain=$GAIN_DB dB, linear=$gain_lin)"
 }
 
 cmd_calibrate() {
@@ -2087,12 +2166,18 @@ cmd_calibrate() {
             --pairs)
                 [[ $# -ge 2 ]] || die "--pairs requires a value"
                 pairs="$2"; shift 2 ;;
+            --pairs=*)
+                pairs="${1#*=}"; shift ;;
             --mic)
                 [[ $# -ge 2 ]] || die "--mic requires a value"
                 mic_target="$2"; shift 2 ;;
+            --mic=*)
+                mic_target="${1#*=}"; shift ;;
             --volume)
                 [[ $# -ge 2 ]] || die "--volume requires a value"
                 vol="$2"; shift 2 ;;
+            --volume=*)
+                vol="${1#*=}"; shift ;;
             --dry-run)
                 dry_run=1; shift ;;
             -h|--help)
@@ -2116,11 +2201,11 @@ cmd_calibrate() {
 import math, sys
 p = int(sys.argv[1])
 v = float(sys.argv[2])
-if p < 1 or p > 7:
+if p < 1 or p > 15:
     sys.exit(1)
-if not math.isfinite(v) or v < 0.1 or v > 1.0:
+if not math.isfinite(v) or v < 0.05 or v > 1.0:
     sys.exit(2)
-' "$pairs" "$vol" || die "Invalid --pairs '$pairs' (1..7) or --volume '$vol' (0.1..1.0)"
+' "$pairs" "$vol" || die "Invalid --pairs '$pairs' (1..15) or --volume '$vol' (0.05..1.0)"
 
     load_state
     local master_id top_id sub_id mic_id
@@ -2173,10 +2258,22 @@ except Exception:
 ' "$master_vol"
     fi
 
+    local saved_al=() cal_spill_zero_params="" cal_spill_restore_params="" idx
+    if [[ "$MODE" == "spillover" ]]; then
+        read -r -a saved_al < <(spillover_band_thresholds "$THRESHOLD_DB" "$LP_HZ")
+        for idx in 0 1 2 3 4 5 6 7; do
+            cal_spill_zero_params+=" \"spill_comp:al_${idx}\" 0.001000"
+            cal_spill_restore_params+=" \"spill_comp:al_${idx}\" ${saved_al[$idx]}"
+        done
+    fi
+
     _cal_cleanup() {
         if [[ -n "$rec_pid" ]] && kill -0 "$rec_pid" 2>/dev/null; then
             kill -INT "$rec_pid" 2>/dev/null || true
             wait "$rec_pid" 2>/dev/null || true
+        fi
+        if [[ -n "$cal_spill_restore_params" ]]; then
+            pw-cli set-param "$sub_id" Props "{ params = [$cal_spill_restore_params ] }" >/dev/null 2>&1 || true
         fi
         wpctl set-mute "$top_id" 0 >/dev/null 2>&1 || true
         wpctl set-mute "$sub_id" 0 >/dev/null 2>&1 || true
@@ -2199,6 +2296,9 @@ except Exception:
     fi
     pw-cli set-param "$top_id" Props "{ params = [ \"top_delayL:Delay (s)\" 0.000000 \"top_delayR:Delay (s)\" 0.000000 ] }" >/dev/null 2>&1 || true
     pw-cli set-param "$sub_id" Props "{ params = [ \"sub_delayL:Delay (s)\" 0.000000 \"sub_delayR:Delay (s)\" 0.000000 ] }" >/dev/null 2>&1 || true
+    if [[ -n "$cal_spill_zero_params" ]]; then
+        pw-cli set-param "$sub_id" Props "{ params = [$cal_spill_zero_params ] }" >/dev/null 2>&1 || true
+    fi
     if [[ "$was_muted" -eq 1 ]]; then
         wpctl set-mute "$master_id" 0 >/dev/null 2>&1 || true
     fi
