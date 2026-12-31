@@ -38,6 +38,7 @@ Usage:
   echo-show-bass.sh status
   echo-show-bass.sh gain <dB>
   echo-show-bass.sh sub-eq <g20,g40,g60,g80,g120,g160,g200>
+  echo-show-bass.sh woofer-limit <spec>
   echo-show-bass.sh delay <ms>
   echo-show-bass.sh polarity
   echo-show-bass.sh latency [--watch [sec]]
@@ -65,6 +66,10 @@ Options (for on/start):
   --synth                        Enable Bankstown sub-bass harmonic synth (25 Hz -> hp)
   --sub-eq <g20,g40,g60,g80,g120,g160,g200>
                              Subwoofer EQ band gains in dB (default: 0,0,0,0,0,0,0)
+  --woofer-limit <spec>          Fast-lookahead bass limiter: ceiling dB (-20..0, default -1.0),
+                                 excursion freq Hz (5..500, e.g. 40 = full @ 40 Hz, half @ 20 Hz,
+                                 quarter @ 10 Hz), combined <dB>@<Hz> or <dB>,<Hz>, or off
+  --woofer-limit-freq <Hz>       Excursion reference frequency in Hz (5..500, or 0/off)
   --jack                         Output bass over headphone jack (hw:Audio,2) + laptop speakers
   --jack-device <alsa_path>      Override ALSA PCM path for --jack (default: hw:Audio,2)
   --mono                         Mix both subwoofer channels to a 50/50 L+R mono sum (default for BT)
@@ -83,6 +88,8 @@ Examples:
   ./echo-show-bass.sh on --mode spillover --synth --gain 2.5
   ./echo-show-bass.sh on --mode spillover --hp 30 --lp 600 --auto-sync --calibrate
   ./echo-show-bass.sh on --mode spillover --sub-eq 0,2,3,1,0,-1,-2
+  ./echo-show-bass.sh on --jack --hp 10 --lp 150 --woofer-limit -1@40
+  ./echo-show-bass.sh woofer-limit -3@50
   ./echo-show-bass.sh calibrate
   ./echo-show-bass.sh gain 4.5
   ./echo-show-bass.sh delay 60
@@ -411,6 +418,9 @@ SYNC_DEADBAND_MS=$(printf '%q' "${SYNC_DEADBAND_MS:-2.0}")
 POLARITY=$(printf '%q' "$POLARITY")
 SYNTH=$(printf '%q' "$SYNTH")
 SUB_EQ_GAINS=$(printf '%q' "${SUB_EQ_GAINS:-0,0,0,0,0,0,0}")
+WOOFER_LIMIT_DB=$(printf '%q' "${WOOFER_LIMIT_DB:--1.0}")
+WOOFER_LIMIT_HZ=$(printf '%q' "${WOOFER_LIMIT_HZ:-0}")
+WOOFER_LIMIT_HAS_EXCURSION=$(printf '%q' "${WOOFER_LIMIT_HAS_EXCURSION:-0}")
 JACK=$(printf '%q' "${JACK:-0}")
 MONO=$(printf '%q' "${MONO:-1}")
 JACK_ALSA_PATH=$(printf '%q' "${JACK_ALSA_PATH:-$DEFAULT_JACK_ALSA_PATH}")
@@ -476,6 +486,119 @@ print(" ".join(parts))
 ' "$1"
 }
 
+parse_woofer_limit_spec() {
+    python3 -c '
+import math, re, sys
+
+spec = sys.argv[1].strip()
+cur_db = float(sys.argv[2])
+cur_hz = float(sys.argv[3])
+
+def fail(msg):
+    print(msg, file=sys.stderr)
+    sys.exit(1)
+
+def parse_token(tok):
+    m = re.fullmatch(r"([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*(db|hz)?", tok.strip(), re.IGNORECASE)
+    if not m:
+        fail(f"Invalid woofer-limit token: {tok!r}")
+    val = float(m.group(1))
+    unit = (m.group(2) or "").lower()
+    if not math.isfinite(val):
+        fail(f"Non-finite woofer-limit value: {tok!r}")
+    return val, unit
+
+def check_db(v):
+    if v < -20.0 or v > 0.0:
+        fail(f"Woofer limit ceiling {v} dB out of range (-20..0 dB)")
+    return v
+
+def check_hz(v):
+    if v == 0.0:
+        return 0.0
+    if v < 5.0 or v > 500.0:
+        fail(f"Woofer limit excursion frequency {v} Hz out of range (5..500 Hz, or 0/off)")
+    return v
+
+low = spec.lower()
+if low in ("off", "none", "disable", "disabled"):
+    print("-1.0 0")
+    sys.exit(0)
+
+parts = re.split(r"[@,:]+", spec)
+if len(parts) == 2:
+    v1, u1 = parse_token(parts[0])
+    v2, u2 = parse_token(parts[1])
+    if u1 == "db" or u2 == "hz":
+        db, hz = v1, v2
+    elif u1 == "hz" or u2 == "db":
+        hz, db = v1, v2
+    elif v1 <= 0.0 and v2 >= 0.0:
+        db, hz = v1, v2
+    elif v1 > 0.0 and v2 <= 0.0:
+        hz, db = v1, v2
+    else:
+        fail(f"Ambiguous woofer-limit spec: {spec!r} (expected <dB>@<Hz>, e.g. -1@40)")
+    db = check_db(db)
+    hz = check_hz(hz)
+elif len(parts) == 1:
+    v, u = parse_token(parts[0])
+    if u == "db":
+        db, hz = check_db(v), cur_hz
+    elif u == "hz":
+        db, hz = cur_db, check_hz(v)
+    elif v <= 0.0:
+        db, hz = check_db(v), cur_hz
+    else:
+        db, hz = cur_db, check_hz(v)
+else:
+    fail(f"Invalid woofer-limit spec: {spec!r} (expected dB, Hz, <dB>@<Hz>, or off)")
+
+hz_str = "0" if hz == 0.0 else f"{hz:.1f}"
+print(f"{db:.1f} {hz_str}")
+' "$1" "$2" "$3"
+}
+
+format_woofer_limit() {
+    python3 -c '
+import sys
+db = float(sys.argv[1])
+hz = float(sys.argv[2])
+if hz > 0.0:
+    print(f"{db:.1f} dB ceiling | excursion {hz:.1f} Hz (0.5x @ {hz/2.0:.1f} Hz, 0.25x @ {hz/4.0:.1f} Hz)")
+else:
+    print(f"{db:.1f} dB ceiling (flat)")
+' "$1" "$2"
+}
+
+woofer_sc_coeffs_block() {
+    python3 -c '
+import cmath, math
+fp = 1.25
+f_base = 40.0
+entries = []
+for fs in (48000, 44100):
+    w = math.tan(math.pi * fp / fs)
+    a1 = (w - 1.0) / (1.0 + w)
+    b = w / (1.0 + w)
+    w0 = 2.0 * math.pi * f_base / fs
+    z0 = cmath.exp(-1j * w0)
+    h = (b + b * z0) / (1.0 + a1 * z0)
+    scale = 1.0 / abs(h)
+    b0 = b * scale
+    entries.append(f"{{ rate = {fs} b0 = {b0:.10f} b1 = {b0:.10f} b2 = 0.0 a1 = {a1:.10f} a2 = 0.0 }}")
+print(" ".join(entries))
+'
+}
+
+woofer_lim_scp() {
+    python3 -c 'import sys; print(f"{float(sys.argv[1]) / 40.0:.6f}")' "$1"
+}
+
+woofer_lim_enabled_flag() {
+    python3 -c 'import sys; print(1 if float(sys.argv[1]) > 0.0 else 0)' "$1"
+}
+
 link_spillover_tap() {
     local attempt
     for attempt in 1 2 3 4 5; do
@@ -489,13 +612,16 @@ link_spillover_tap() {
 }
 
 generate_config() {
-    local hp_f lp_f max_delay_s synth_floor gain_pos gain_neg sub_eq
+    local hp_f lp_f max_delay_s synth_floor gain_pos gain_neg sub_eq lim_db_f lim_al_lin lim_scp sc_coeffs
     hp_f="$(fmt_float "$HP_HZ")"
     lp_f="$(fmt_float "$LP_HZ")"
     max_delay_s="$(ms_to_sec "${MAX_DELAY_MS:-10000}")"
     synth_floor="$(python3 -c 'import sys; hp=float(sys.argv[1]); print(f"{max(10.0, min(25.0, hp)):.6f}")' "$HP_HZ")"
     read -r gain_pos gain_neg < <(polarity_gains "$GAIN_DB" "$POLARITY")
     sub_eq="$(sub_eq_node "${SUB_EQ_GAINS:-0,0,0,0,0,0,0}")"
+    lim_db_f="$(fmt_float "${WOOFER_LIMIT_DB:--1.0}")"
+    lim_al_lin="$(db_to_lin "${WOOFER_LIMIT_DB:--1.0}")"
+    lim_scp="$(woofer_lim_scp "${WOOFER_LIMIT_HZ:-0}")"
 
     local top_nodes top_links top_inputs top_outputs
     local sub_nodes sub_links sub_inputs sub_outputs
@@ -526,7 +652,45 @@ EOF
         top_outputs='[ "top_passL:Out" "top_passR:Out" ]'
     fi
 
-    local sub_tail_nodes sub_tail_links
+    local sub_tail_nodes sub_tail_links woofer_excursion_nodes="" woofer_excursion_links
+    if [[ "${WOOFER_LIMIT_HAS_EXCURSION:-0}" -eq 1 ]]; then
+        sc_coeffs="$(woofer_sc_coeffs_block)"
+        woofer_excursion_nodes=$(cat <<EOF
+                    { type = builtin label = bq_raw name = woofer_scL config = { coefficients = [ $sc_coeffs ] } }
+                    { type = builtin label = bq_raw name = woofer_scR config = { coefficients = [ $sc_coeffs ] } }
+                    {
+                        type   = lv2
+                        plugin = "http://lsp-plug.in/plugins/lv2/sc_compressor_stereo"
+                        name   = woofer_lim
+                        control = {
+                            "enabled" = 1 "sct" = 2 "scm" = 0 "scs" = 5 "cm" = 0
+                            "sla" = 5.000000 "at" = 0.000000 "hold" = 60.000000 "rt" = 200.000000
+                            "cr" = 100.000000 "kn" = 1.000000 "al" = $lim_al_lin "scp" = $lim_scp
+                            "mk" = 1.000000 "cdr" = 0.000000 "cwt" = 1.000000 "cdw" = 100.000000
+                            "g_in" = 1.000000 "g_out" = 1.000000
+                        }
+                    }
+EOF
+)
+        woofer_excursion_links=$(cat <<'EOF'
+                    { output = "sub_delayL:Out"   input = "woofer_lim:in_l" }
+                    { output = "sub_delayR:Out"   input = "woofer_lim:in_r" }
+                    { output = "sub_delayL:Out"   input = "woofer_scL:In" }
+                    { output = "sub_delayR:Out"   input = "woofer_scR:In" }
+                    { output = "woofer_scL:Out"   input = "woofer_lim:sc_l" }
+                    { output = "woofer_scR:Out"   input = "woofer_lim:sc_r" }
+                    { output = "woofer_lim:out_l" input = "sub_lim:in_1" }
+                    { output = "woofer_lim:out_r" input = "sub_lim:in_2" }
+EOF
+)
+    else
+        woofer_excursion_links=$(cat <<'EOF'
+                    { output = "sub_delayL:Out" input = "sub_lim:in_1" }
+                    { output = "sub_delayR:Out" input = "sub_lim:in_2" }
+EOF
+)
+    fi
+
     sub_tail_nodes=$(cat <<EOF
                     { type = builtin label = copy   name = sub_preL }
                     { type = builtin label = copy   name = sub_preR }
@@ -537,15 +701,16 @@ EOF
 $sub_eq
                     { type = builtin label = delay  name = sub_delayL config = { "max-delay" = $max_delay_s "latency" = 0.000000 } control = { "Delay (s)" = 0.000000 "Feedback" = 0.000000 "Feedforward" = 0.000000 } }
                     { type = builtin label = delay  name = sub_delayR config = { "max-delay" = $max_delay_s "latency" = 0.000000 } control = { "Delay (s)" = 0.000000 "Feedback" = 0.000000 "Feedforward" = 0.000000 } }
+$woofer_excursion_nodes
                     {
                         type   = lv2
                         plugin = "http://plugin.org.uk/swh-plugins/fastLookaheadLimiter"
                         name   = sub_lim
-                        control = { "ingain" = 0.000000 "limit" = -1.000000 "release" = 0.250000 }
+                        control = { "ingain" = 0.000000 "limit" = $lim_db_f "release" = 0.250000 }
                     }
 EOF
 )
-    sub_tail_links=$(cat <<'EOF'
+    sub_tail_links=$(cat <<EOF
                     { output = "sub_preL:Out"   input = "sub_gainL:In 1" }
                     { output = "sub_preL:Out"   input = "sub_invL:In" }
                     { output = "sub_invL:Out"   input = "sub_gainL:In 2" }
@@ -556,8 +721,7 @@ EOF
                     { output = "sub_gainR:Out"  input = "sub_eq:in_r" }
                     { output = "sub_eq:out_l"   input = "sub_delayL:In" }
                     { output = "sub_eq:out_r"   input = "sub_delayR:In" }
-                    { output = "sub_delayL:Out" input = "sub_lim:in_1" }
-                    { output = "sub_delayR:Out" input = "sub_lim:in_2" }
+$woofer_excursion_links
 EOF
 )
     sub_outputs='[ "sub_lim:out_1" "sub_lim:out_2" ]'
@@ -976,6 +1140,10 @@ cmd_on() {
     POLARITY="1"
     SYNTH="0"
     SUB_EQ_GAINS="0,0,0,0,0,0,0"
+    WOOFER_LIMIT_DB="-1.0"
+    WOOFER_LIMIT_HZ="0"
+    WOOFER_LIMIT_HAS_EXCURSION="0"
+    local woofer_limit_spec="" woofer_limit_freq_arg=""
     JACK="0"
     MONO="1"
     MONO_SET="0"
@@ -1045,6 +1213,16 @@ cmd_on() {
             --sub-eq)
                 [[ $# -ge 2 ]] || die "--sub-eq requires a value"
                 SUB_EQ_GAINS="$2"; shift 2 ;;
+            --woofer-limit)
+                [[ $# -ge 2 ]] || die "--woofer-limit requires a value"
+                woofer_limit_spec="$2"; shift 2 ;;
+            --woofer-limit=*)
+                woofer_limit_spec="${1#*=}"; shift ;;
+            --woofer-limit-freq)
+                [[ $# -ge 2 ]] || die "--woofer-limit-freq requires a value"
+                woofer_limit_freq_arg="$2"; shift 2 ;;
+            --woofer-limit-freq=*)
+                woofer_limit_freq_arg="${1#*=}"; shift ;;
             --jack)
                 JACK="1"; shift ;;
             --jack-device)
@@ -1111,6 +1289,20 @@ if not math.isfinite(db) or db < 0:
     sys.exit(2)
 ' "$SYNC_INTERVAL" "$SYNC_DEADBAND_MS" || die "Invalid --sync-interval '$SYNC_INTERVAL' (>0s) or --sync-deadband '$SYNC_DEADBAND_MS' (>=0ms)"
     sub_eq_gains_valid "$SUB_EQ_GAINS" || die "Invalid --sub-eq '$SUB_EQ_GAINS' (expected 7 comma-separated dB values for 20,40,60,80,120,160,200 Hz)"
+    if [[ -n "$woofer_limit_spec" ]]; then
+        read -r WOOFER_LIMIT_DB WOOFER_LIMIT_HZ < <(parse_woofer_limit_spec "$woofer_limit_spec" "$WOOFER_LIMIT_DB" "$WOOFER_LIMIT_HZ") \
+            || die "Invalid --woofer-limit '$woofer_limit_spec'"
+    fi
+    if [[ -n "$woofer_limit_freq_arg" ]]; then
+        local freq_low="${woofer_limit_freq_arg,,}"
+        if [[ "$freq_low" == "off" || "$freq_low" == "none" ]]; then
+            WOOFER_LIMIT_HZ="0"
+        else
+            read -r _ WOOFER_LIMIT_HZ < <(parse_woofer_limit_spec "${woofer_limit_freq_arg}Hz" "$WOOFER_LIMIT_DB" "$WOOFER_LIMIT_HZ") \
+                || die "Invalid --woofer-limit-freq '$woofer_limit_freq_arg'"
+        fi
+    fi
+    WOOFER_LIMIT_HAS_EXCURSION="$(woofer_lim_enabled_flag "$WOOFER_LIMIT_HZ")"
     if [[ -n "$CAL_PAIRS" ]]; then
         python3 -c 'import sys; p=int(sys.argv[1]); sys.exit(0 if 1 <= p <= 15 else 1)' "$CAL_PAIRS" \
             || die "Invalid --pairs '$CAL_PAIRS' (expected integer 1..15)"
@@ -1263,6 +1455,7 @@ if not math.isfinite(db) or db < 0:
         echo "  Mode:       $MODE"
         echo "  Band:       $HP_HZ Hz - $LP_HZ Hz (synth=$SYNTH)"
         echo "  Gain:       $GAIN_DB dB (polarity=$POLARITY)"
+        echo "  Woofer Lim: $(format_woofer_limit "$WOOFER_LIMIT_DB" "$WOOFER_LIMIT_HZ")"
         echo "  Delay:      $DELAY_MS ms (offsets: laptop=${LAPTOP_OFFSET_MS}ms sub=${SUB_OFFSET_MS}ms)"
         echo "  Laptop:     $LAPTOP_SINK"
         if [[ "$JACK" -eq 1 ]]; then
@@ -1438,6 +1631,7 @@ else:
     fi
     echo "  Offsets:    laptop=${LAPTOP_OFFSET_MS} ms | sub=${SUB_OFFSET_MS} ms (ProcessLatency)"
     echo "  Sub EQ:     ${SUB_EQ_GAINS:-0,0,0,0,0,0,0} dB (20/40/60/80/120/160/200 Hz)"
+    echo "  Woofer Lim: $(format_woofer_limit "${WOOFER_LIMIT_DB:--1.0}" "${WOOFER_LIMIT_HZ:-0}")"
     if [[ "$AUTO_SYNC" -eq 1 ]]; then
         echo "  Auto-Sync:  loop (PID $(cat "$SYNC_PID_FILE" 2>/dev/null || echo '?'), interval=${SYNC_INTERVAL}s, deadband=${SYNC_DEADBAND_MS}ms)"
     else
@@ -1481,6 +1675,7 @@ cmd_status() {
         echo "  Gain:       $GAIN_DB dB (polarity=$POLARITY)"
         echo "  Delay:      $DELAY_MS ms (offsets: laptop=${LAPTOP_OFFSET_MS:-0.0}ms sub=${SUB_OFFSET_MS:-0.0}ms)"
         echo "  Sub EQ:     ${SUB_EQ_GAINS:-0,0,0,0,0,0,0} dB (20/40/60/80/120/160/200 Hz)"
+        echo "  Woofer Lim: $(format_woofer_limit "${WOOFER_LIMIT_DB:--1.0}" "${WOOFER_LIMIT_HZ:-0}")"
         echo "  Laptop:     $LAPTOP_SINK"
         if [[ "${JACK:-0}" -eq 1 ]]; then
             echo "  Output:     jack (${JACK_ALSA_PATH:-$DEFAULT_JACK_ALSA_PATH})"
@@ -1550,6 +1745,52 @@ cmd_sub_eq() {
     pw-cli set-param "$sub_id" Props "{ params = [ $params ] }" >/dev/null
     save_state
     echo "Updated sub EQ (dB): 20/40/60/80/120/160/200 Hz = $SUB_EQ_GAINS"
+}
+
+cmd_woofer_limit() {
+    [[ $# -ge 1 ]] || die "Usage: $0 woofer-limit <dB|Hz|<dB>@<Hz>|off>"
+    is_running || die "Echo Show 2.1 pipeline is not running"
+    load_state
+
+    local spec="$1"
+    if [[ $# -ge 2 ]]; then
+        spec="${1}@${2}"
+    fi
+
+    local cur_db="${WOOFER_LIMIT_DB:--1.0}"
+    local cur_hz="${WOOFER_LIMIT_HZ:-0}"
+    local has_exc="${WOOFER_LIMIT_HAS_EXCURSION:-0}"
+    local new_db new_hz
+    read -r new_db new_hz < <(parse_woofer_limit_spec "$spec" "$cur_db" "$cur_hz") \
+        || die "Invalid woofer-limit spec '$spec'"
+
+    local sub_id lim_db_f lim_al_lin lim_scp new_exc
+    sub_id="$(find_node_id "echo_show_sub")"
+    [[ -n "$sub_id" ]] || die "echo_show_sub node not found"
+    lim_db_f="$(fmt_float "$new_db")"
+    new_exc="$(woofer_lim_enabled_flag "$new_hz")"
+
+    pw-cli set-param "$sub_id" Props "{ params = [ \"sub_lim:limit\" $lim_db_f ] }" >/dev/null
+    WOOFER_LIMIT_DB="$new_db"
+
+    if [[ "$has_exc" -eq 1 ]]; then
+        if [[ "$new_exc" -eq 1 ]]; then
+            lim_al_lin="$(db_to_lin "$new_db")"
+            lim_scp="$(woofer_lim_scp "$new_hz")"
+            pw-cli set-param "$sub_id" Props "{ params = [ \"woofer_lim:enabled\" 1 \"woofer_lim:al\" $lim_al_lin \"woofer_lim:scp\" $lim_scp ] }" >/dev/null
+        else
+            pw-cli set-param "$sub_id" Props "{ params = [ \"woofer_lim:enabled\" 0 ] }" >/dev/null
+        fi
+        WOOFER_LIMIT_HZ="$new_hz"
+        save_state
+        echo "Updated woofer limit: $(format_woofer_limit "$WOOFER_LIMIT_DB" "$WOOFER_LIMIT_HZ")"
+    else
+        save_state
+        if [[ "$new_exc" -eq 1 ]]; then
+            die "Excursion limiter node was not enabled at startup; restart with '--woofer-limit $spec' to enable frequency-dependent excursion limiting."
+        fi
+        echo "Updated woofer limit: $(format_woofer_limit "$WOOFER_LIMIT_DB" "$WOOFER_LIMIT_HZ")"
+    fi
 }
 
 cmd_delay() {
@@ -1768,13 +2009,15 @@ while running:
                 if echo_sink.startswith("bluez_output.") and sub_raw < 1.0:
                     pass
                 else:
-                    # echo_show_sub always terminates in sub_lim (fastLookaheadLimiter = 5.0 ms lookahead).
-                    # In spillover mode the sub is fed by the main graph spillover tap, so the
-                    # sub path also includes the main graph latency up to that tap (lap_raw - 5 ms
-                    # of wlim/tlim lookahead), making sub_lv2_ms = lap_raw.
-                    sub_lim_samples = int(round(0.005 * rate))
+                    # echo_show_sub terminates in sub_lim (fastLookaheadLimiter = 5.0 ms lookahead),
+                    # plus woofer_lim (sc_compressor_stereo, sla = 5.0 ms lookahead) when excursion limiting
+                    # was enabled at startup. In spillover mode the sub is fed by the main graph
+                    # spillover tap, so the sub path also includes main graph latency up to that tap
+                    # (lap_raw - 5 ms of wlim/tlim lookahead), making sub_lv2_ms = lap_raw (+ extra).
+                    extra_lim_ms = 5.0 if st.get("WOOFER_LIMIT_HAS_EXCURSION", "0") == "1" else 0.0
+                    sub_lim_samples = int(round((0.005 + extra_lim_ms / 1000.0) * rate))
                     top_lv2_ms = 0.0
-                    sub_lv2_ms = 5.0 if mode == "crossover" else lap_raw
+                    sub_lv2_ms = (5.0 + extra_lim_ms) if mode == "crossover" else (lap_raw + extra_lim_ms)
                     lap_total = lap_raw + top_lv2_ms + lap_off
                     sub_total = sub_raw + sub_lv2_ms + sub_off
                     diff = sub_total - lap_total
@@ -1836,11 +2079,12 @@ print_latency_once() {
     pw-dump 2>/dev/null | python3 -c '
 import json, sys
 
-laptop_name, sub_name, lap_off_s, sub_off_s, delay_s, auto_sync_s, mode = sys.argv[1:8]
+laptop_name, sub_name, lap_off_s, sub_off_s, delay_s, auto_sync_s, mode, has_exc_s = sys.argv[1:9]
 lap_off_cfg = float(lap_off_s or 0.0)
 sub_off_cfg = float(sub_off_s or 0.0)
 manual_delay = float(delay_s or 0.0)
 auto_sync = (auto_sync_s == "1")
+extra_lim_ms = 5.0 if has_exc_s == "1" else 0.0
 
 try:
     objs = json.load(sys.stdin)
@@ -1997,7 +2241,7 @@ if sub_br:
 else:
     print(f"  Branch:     echo_show_sub  not running  (configured offset={sub_off_cfg:.1f} ms)")
 
-sub_lv2_ms = 5.0 if mode == "crossover" else (lap_raw[1] if lap_raw[1] is not None else 0.0)
+sub_lv2_ms = (5.0 + extra_lim_ms) if mode == "crossover" else ((lap_raw[1] if lap_raw[1] is not None else 0.0) + extra_lim_ms)
 eff_top = (lap_raw[1] + (top_tot[1] if (top_br and top_tot[1] is not None) else 0.0) + lap_off_cfg) if lap_raw[1] is not None else None
 eff_sub = (sub_raw[1] + sub_lv2_ms + sub_off_cfg) if sub_raw[1] is not None else None
 
@@ -2042,7 +2286,7 @@ else:
     print(f"  state={comb_state}  reported_upstream={fmt_range(comb_lat)}")
     if comb_state != "running":
         print("  Note: PipeWire updates upstream lip-sync latency once an audio/video stream plays")
-' "${LAPTOP_SINK:-$DEFAULT_LAPTOP_SINK}" "${ECHO_SINK:-}" "${LAPTOP_OFFSET_MS:-0.0}" "${SUB_OFFSET_MS:-0.0}" "${DELAY_MS:-0.0}" "${AUTO_SYNC:-0}" "${MODE:-crossover}"
+' "${LAPTOP_SINK:-$DEFAULT_LAPTOP_SINK}" "${ECHO_SINK:-}" "${LAPTOP_OFFSET_MS:-0.0}" "${SUB_OFFSET_MS:-0.0}" "${DELAY_MS:-0.0}" "${AUTO_SYNC:-0}" "${MODE:-crossover}" "${WOOFER_LIMIT_HAS_EXCURSION:-0}"
     if [[ "${AUTO_SYNC:-0}" -eq 1 ]]; then
         if is_sync_running; then
             echo "Sync Loop:  RUNNING (PID $(cat "$SYNC_PID_FILE"), interval=${SYNC_INTERVAL:-1.0}s, deadband=${SYNC_DEADBAND_MS:-2.0}ms)"
@@ -2821,13 +3065,14 @@ print(f"{lr:.3f} {sr:.3f}")
 import sys
 delta, lap_raw, sub_raw = float(sys.argv[1]), float(sys.argv[2]), float(sys.argv[3])
 mode = sys.argv[4]
-sub_lv2_ms = 5.0 if mode == "crossover" else lap_raw
+extra_lim_ms = 5.0 if sys.argv[5] == "1" else 0.0
+sub_lv2_ms = (5.0 + extra_lim_ms) if mode == "crossover" else (lap_raw + extra_lim_ms)
 unreported = delta - (sub_raw + sub_lv2_ms - lap_raw)
 if unreported >= 0.0:
     print(f"0.0 {unreported:.1f} {unreported:+.1f}")
 else:
     print(f"{-unreported:.1f} 0.0 {unreported:+.1f}")
-' "$CAL_DELTA_MS" "$lap_raw" "$sub_raw" "$MODE")
+' "$CAL_DELTA_MS" "$lap_raw" "$sub_raw" "$MODE" "${WOOFER_LIMIT_HAS_EXCURSION:-0}")
 
         LAPTOP_OFFSET_MS="$new_lap_off"
         SUB_OFFSET_MS="$new_sub_off"
@@ -2894,6 +3139,10 @@ main() {
         sub-eq)
             shift
             cmd_sub_eq "$@"
+            ;;
+        woofer-limit|limit)
+            shift
+            cmd_woofer_limit "$@"
             ;;
         delay)
             shift
