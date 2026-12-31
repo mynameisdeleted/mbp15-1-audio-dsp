@@ -17,6 +17,13 @@ GRAPH_SRC="$SCRIPT_DIR/graph.json"
 OVERRIDE="$SCRIPT_DIR/user_eq.json"
 MERGED="$HOME/.audiograph.json"
 GRAPH_DST="/usr/share/t2-linux-audio/15_1/graph.json"
+DROPIN_SRC="$SCRIPT_DIR/pipewire.conf.d/50-t2-151-speaker-split.conf"
+DROPIN_DST="$HOME/.config/pipewire/pipewire.conf.d/50-t2-151-speaker-split.conf"
+MAIN_DROPIN_DST="$HOME/.config/pipewire/pipewire.conf.d/50-t2-151-main-graph.conf"
+WP_RULE_SRC="$SCRIPT_DIR/wireplumber.conf.d/52-t2-dsp-fix.conf"
+WP_RULE_DST="$HOME/.config/wireplumber/wireplumber.conf.d/52-t2-dsp-fix.conf"
+DROPIN_CHANGED=0
+WP_RULE_CHANGED=0
 
 FORCE=0
 SIMPLE=0
@@ -128,6 +135,48 @@ echo "Installing $MERGED -> $GRAPH_DST"
 sudo cp "$MERGED" "$GRAPH_DST.tmp"
 sudo mv -f "$GRAPH_DST.tmp" "$GRAPH_DST"
 
+# --- install speaker-split drop-in (6-ch graph -> 4-ch RawSpeakers) --------
+if [ -f "$DROPIN_SRC" ]; then
+    mkdir -p "$(dirname "$DROPIN_DST")"
+    if ! cmp -s "$DROPIN_SRC" "$DROPIN_DST"; then
+        cp "$DROPIN_SRC" "$DROPIN_DST"
+        DROPIN_CHANGED=1
+        echo "Installed speaker-split drop-in -> $DROPIN_DST"
+    else
+        echo "ok: speaker-split drop-in already up to date"
+    fi
+fi
+
+# --- install main-graph drop-in (generated from graph.json) ---------------
+# The stock t2-linux-audio software-dsp rule only matches the ALSA node name
+# alsa_output.platform-sound.RawSpeakers. On systems where the sink is named
+# alsa_output.hw_Audio_0 the main graph is never created after reboot, so we
+# create it directly as a PipeWire module instead.
+MAIN_DROPIN_TMP="$(mktemp)"
+python3 "$SCRIPT_DIR/gen-main-graph-dropin.py" "$MERGED" > "$MAIN_DROPIN_TMP" || die "gen-main-graph-dropin.py failed"
+mkdir -p "$(dirname "$MAIN_DROPIN_DST")"
+if ! cmp -s "$MAIN_DROPIN_TMP" "$MAIN_DROPIN_DST"; then
+    cp "$MAIN_DROPIN_TMP" "$MAIN_DROPIN_DST"
+    DROPIN_CHANGED=1
+    echo "Installed main-graph drop-in -> $MAIN_DROPIN_DST"
+else
+    echo "ok: main-graph drop-in already up to date"
+fi
+chmod 644 "$MAIN_DROPIN_DST" 2>/dev/null || true
+rm -f "$MAIN_DROPIN_TMP"
+
+# --- install WirePlumber DSP fix rule ------------------------------------
+if [ -f "$WP_RULE_SRC" ]; then
+    mkdir -p "$(dirname "$WP_RULE_DST")"
+    if ! cmp -s "$WP_RULE_SRC" "$WP_RULE_DST"; then
+        cp "$WP_RULE_SRC" "$WP_RULE_DST"
+        WP_RULE_CHANGED=1
+        echo "Installed WirePlumber DSP fix rule -> $WP_RULE_DST"
+    else
+        echo "ok: WirePlumber DSP fix rule already up to date"
+    fi
+fi
+
 if [ "$HOT" -eq 1 ]; then
     echo "Hot-reloading WirePlumber graph (zero audio drop)..."
     if systemctl --user reload wireplumber 2>/dev/null || pkill -HUP -f wireplumber 2>/dev/null; then
@@ -149,7 +198,14 @@ if [ "$HOT" -eq 1 ]; then
     exit 0
 fi
 
-# --- full WirePlumber restart -----------------------------------------
+# --- full PipeWire + WirePlumber restart ------------------------------
+# The drop-ins are PipeWire modules, so they need a PipeWire restart (not just
+# WirePlumber) to load. Only do it when a drop-in changed.
+if [ "$DROPIN_CHANGED" -eq 1 ]; then
+    echo "Restarting PipeWire to load DSP drop-ins"
+    systemctl --user restart pipewire 2>/dev/null || true
+    sleep 1.0
+fi
 echo "Restarting WirePlumber"
 systemctl --user reset-failed wireplumber 2>/dev/null || true
 systemctl --user restart wireplumber

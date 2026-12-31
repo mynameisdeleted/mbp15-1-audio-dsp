@@ -31,7 +31,7 @@ Usage:
   echo-show-bass.sh off|stop
   echo-show-bass.sh status
   echo-show-bass.sh gain <dB>
-  echo-show-bass.sh threshold <dB>
+  echo-show-bass.sh sub-eq <g20,g40,g60,g80,g120,g160,g200>
   echo-show-bass.sh delay <ms>
   echo-show-bass.sh polarity
   echo-show-bass.sh latency [--watch [sec]]
@@ -57,7 +57,8 @@ Options (for on/start):
   --mic <node.name>              Calibration mic source (default: audio_effect.t2-151-mic; for calibrate or on --calibrate)
   --invert                       Invert subwoofer polarity
   --synth                        Enable Bankstown sub-bass harmonic synth (25 Hz -> hp)
-  --threshold <dB>               Spillover saturation headroom trim in dB (default: 0.0; negative spills earlier, positive keeps more on laptop)
+  --sub-eq <g20,g40,g60,g80,g120,g160,g200>
+                             Subwoofer EQ band gains in dB (default: 0,0,0,0,0,0,0)
   --jack                         Output bass over headphone jack (hw:Audio,2) + laptop speakers
   --jack-device <alsa_path>      Override ALSA PCM path for --jack (default: hw:Audio,2)
   --mono                         Mix both subwoofer channels to a 50/50 L+R mono sum (default for BT)
@@ -71,10 +72,11 @@ Examples:
   ./echo-show-bass.sh
   ./echo-show-bass.sh on --jack --lp 120 --gain 2.0
   ./echo-show-bass.sh on --jack --mono --lp 120 --gain 2.0
-  ./echo-show-bass.sh on --jack --mode spillover --threshold -16 --lp 150
+  ./echo-show-bass.sh on --jack --mode spillover --lp 150
   ./echo-show-bass.sh on --mode crossover --hp 60 --lp 150 --gain 3.0 --delay 45
-  ./echo-show-bass.sh on --mode spillover --threshold -18 --synth --gain 2.5
+  ./echo-show-bass.sh on --mode spillover --synth --gain 2.5
   ./echo-show-bass.sh on --mode spillover --hp 30 --lp 600 --auto-sync --calibrate
+  ./echo-show-bass.sh on --mode spillover --sub-eq 0,2,3,1,0,-1,-2
   ./echo-show-bass.sh calibrate
   ./echo-show-bass.sh gain 4.5
   ./echo-show-bass.sh delay 60
@@ -152,6 +154,18 @@ find_node_id() {
     local node_name="$1"
     pw-dump 2>/dev/null | jq -r --arg name "$node_name" '
         first(.[] | select(.type == "PipeWire:Interface:Node" and .info.props["node.name"] == $name) | .id) // empty
+    '
+}
+
+find_laptop_alsa_sink() {
+    pw-dump 2>/dev/null | jq -r '
+        [ .[]
+          | select(.type == "PipeWire:Interface:Node"
+                   and ((.info.props["media.class"] // "") | startswith("Audio/Sink"))
+                   and ((.info.props["node.name"] // "") | startswith("alsa_output.")))
+        ]
+        | sort_by(((.info.props["node.description"] // "") | ascii_downcase | contains("apple")) | not)
+        | .[0].info.props["node.name"] // empty
     '
 }
 
@@ -318,7 +332,7 @@ SYNC_INTERVAL=$(printf '%q' "${SYNC_INTERVAL:-1.0}")
 SYNC_DEADBAND_MS=$(printf '%q' "${SYNC_DEADBAND_MS:-2.0}")
 POLARITY=$(printf '%q' "$POLARITY")
 SYNTH=$(printf '%q' "$SYNTH")
-THRESHOLD_DB=$(printf '%q' "$THRESHOLD_DB")
+SUB_EQ_GAINS=$(printf '%q' "${SUB_EQ_GAINS:-0,0,0,0,0,0,0}")
 JACK=$(printf '%q' "${JACK:-0}")
 MONO=$(printf '%q' "${MONO:-1}")
 JACK_ALSA_PATH=$(printf '%q' "${JACK_ALSA_PATH:-$DEFAULT_JACK_ALSA_PATH}")
@@ -333,137 +347,77 @@ load_state() {
     source "$STATE_FILE"
 }
 
-spillover_rms_threshold() {
-    local thr_db="$1"
+sub_eq_gains_valid() {
     python3 -c '
 import sys
-thr = float(sys.argv[1])
-print(f"{min(1.0, max(0.001, 10.0 ** ((-14.0 + thr) / 20.0))):.6f}")
-' "$thr_db"
+parts = sys.argv[1].split(",")
+if len(parts) != 7:
+    sys.exit(1)
+for p in parts:
+    float(p)
+' "$1"
 }
 
-spillover_rms_node() {
-    local thr_db="$1" hp_hz="$2" lp_hz="$3"
-    local rms_al hp_f lp_f
-    rms_al="$(spillover_rms_threshold "$thr_db")"
-    hp_f="$(fmt_float "$hp_hz")"
-    lp_f="$(fmt_float "$lp_hz")"
-    cat <<EOF
-                    {
-                        type   = lv2
-                        plugin = "http://lsp-plug.in/plugins/lv2/compressor_stereo"
-                        name   = rms_lim
-                        control = {
-                            "enabled" = 1 "g_in" = 1.000000 "g_out" = 1.000000
-                            "ssplit" = 0 "sct" = 0 "scm" = 1 "sla" = 0.000000
-                            "shpm" = 2 "shpf" = $hp_f "slpm" = 2 "slpf" = $lp_f "cm" = 0
-                            "al" = $rms_al "at" = 250.000000 "rt" = 1000.000000
-                            "cr" = 4.000000 "kn" = 0.794328 "mk" = 1.000000
-                            "cdr" = 0.000000 "cwt" = 1.000000 "cdw" = 100.000000
-                        }
-                    }
-EOF
-}
-
-spillover_band_thresholds() {
-    local thr_db="$1" lp_hz="$2"
+sub_eq_node() {
+    local gains_csv="$1"
     python3 -c '
 import sys
-thr = float(sys.argv[1])
-lp = float(sys.argv[2])
-std_splits = [40.0, 50.0, 60.0, 80.0, 120.0, 200.0, 500.0]
-splits = [f for f in std_splits if f < lp * 0.92][:6]
-splits.append(lp)
-def band_base_db(upper):
-    if upper <= 40.0: return -54.0
-    if upper <= 50.0: return -29.5
-    if upper <= 60.0: return -19.5
-    if upper <= 80.0: return -14.0
-    if upper <= 120.0: return -10.1
-    if upper <= 200.0: return -8.6
-    return -6.6
-als = []
-for i in range(8):
-    if i < len(splits):
-        b = band_base_db(splits[i])
-        v = min(1.0, max(0.001, 10.0 ** ((b + thr) / 20.0)))
-    else:
-        v = 1.0
-    als.append(v)
-print(" ".join(f"{v:.6f}" for v in als))
-' "$thr_db" "$lp_hz"
-}
-
-spillover_mb_node() {
-    local thr_db="$1" lp_hz="$2" node_name="$3" is_ref="$4"
-    python3 -c '
-import sys
-thr = float(sys.argv[1])
-lp = float(sys.argv[2])
-name = sys.argv[3]
-is_ref = (sys.argv[4] == "1")
-std_splits = [40.0, 50.0, 60.0, 80.0, 120.0, 200.0, 500.0]
-splits = [f for f in std_splits if f < lp * 0.92][:6]
-splits.append(lp)
-k = len(splits)
-def band_params(upper):
-    if upper <= 40.0: return (-54.0, 5.0, 100.0, 30.0)
-    if upper <= 50.0: return (-29.5, 6.0, 110.0, 30.0)
-    if upper <= 60.0: return (-19.5, 6.0, 100.0, 25.0)
-    if upper <= 80.0: return (-14.0, 5.0, 90.0, 20.0)
-    if upper <= 120.0: return (-10.1, 4.5, 80.0, 16.0)
-    if upper <= 200.0: return (-8.6, 4.0, 60.0, 10.0)
-    return (-6.6, 3.0, 40.0, 6.0)
+gains = [float(x) for x in sys.argv[1].split(",")]
+freqs = [20.0, 40.0, 60.0, 80.0, 120.0, 160.0, 200.0]
 lines = [
     "                    {",
     "                        type   = lv2",
-    "                        plugin = \"http://lsp-plug.in/plugins/lv2/mb_compressor_stereo\"",
-    f"                        name   = {name}",
+    "                        plugin = \"http://lsp-plug.in/plugins/lv2/para_equalizer_x16_stereo\"",
+    "                        name   = sub_eq",
     "                        control = {",
-    "                            \"enabled\" = 1 \"mode\" = 0 \"envb\" = 0 \"ssplit\" = 0",
-    "                            \"g_in\" = 1.000000 \"g_out\" = 1.000000 \"g_dry\" = 0.000000 \"g_wet\" = 1.000000 \"drywet\" = 100.000000",
+    "                            \"enabled\" = 1 \"mode\" = 0 \"g_in\" = 1.000000 \"g_out\" = 1.000000",
 ]
-for j in range(1, 8):
-    if j <= k:
-        lines.append(f"                            \"cbe_{j}\" = 1 \"sf_{j}\" = {splits[j - 1]:.6f}")
-    else:
-        lines.append(f"                            \"cbe_{j}\" = 0")
-for i in range(8):
-    if i < k:
-        if is_ref:
-            lines.append(f"                            \"ce_{i}\" = 1 \"cm_{i}\" = 0 \"scm_{i}\" = 0 \"sla_{i}\" = 0.000000 \"al_{i}\" = 1.000000 \"at_{i}\" = 5.000000 \"rt_{i}\" = 100.000000 \"cr_{i}\" = 1.000000 \"kn_{i}\" = 1.000000 \"mk_{i}\" = 1.000000")
-        else:
-            b, at, rt, cr = band_params(splits[i])
-            al = min(1.0, max(0.001, 10.0 ** ((b + thr) / 20.0)))
-            lines.append(f"                            \"ce_{i}\" = 1 \"cm_{i}\" = 0 \"scm_{i}\" = 0 \"sla_{i}\" = 0.000000 \"al_{i}\" = {al:.6f} \"at_{i}\" = {at:.6f} \"rt_{i}\" = {rt:.6f} \"cr_{i}\" = {cr:.6f} \"kn_{i}\" = 0.794328 \"mk_{i}\" = 1.000000")
-    elif i == k:
-        lines.append(f"                            \"ce_{i}\" = 1 \"cm_{i}\" = 0 \"scm_{i}\" = 0 \"sla_{i}\" = 0.000000 \"al_{i}\" = 1.000000 \"at_{i}\" = 5.000000 \"rt_{i}\" = 100.000000 \"cr_{i}\" = 1.000000 \"kn_{i}\" = 1.000000 \"mk_{i}\" = 1.000000")
-    else:
-        lines.append(f"                            \"ce_{i}\" = 0 \"cm_{i}\" = 0 \"scm_{i}\" = 0 \"sla_{i}\" = 0.000000 \"al_{i}\" = 1.000000 \"at_{i}\" = 5.000000 \"rt_{i}\" = 100.000000 \"cr_{i}\" = 1.000000 \"kn_{i}\" = 1.000000 \"mk_{i}\" = 1.000000")
+for i, (f, db) in enumerate(zip(freqs, gains)):
+    g = 10.0 ** (db / 20.0)
+    lines.append(f"                            \"ft_{i}\" = 1 \"f_{i}\" = {f:.6f} \"g_{i}\" = {g:.6f} \"q_{i}\" = 1.000000")
+for i in range(7, 16):
+    lines.append(f"                            \"ft_{i}\" = 0")
 lines.extend([
     "                        }",
     "                    }",
 ])
 print("\n".join(lines))
-' "$thr_db" "$lp_hz" "$node_name" "$is_ref"
+' "$gains_csv"
+}
+
+sub_eq_params() {
+    python3 -c '
+import sys
+gains = [float(x) for x in sys.argv[1].split(",")]
+freqs = [20.0, 40.0, 60.0, 80.0, 120.0, 160.0, 200.0]
+parts = []
+for i, (f, db) in enumerate(zip(freqs, gains)):
+    g = 10.0 ** (db / 20.0)
+    parts.append(f"\"sub_eq:ft_{i}\" 1 \"sub_eq:f_{i}\" {f:.6f} \"sub_eq:g_{i}\" {g:.6f} \"sub_eq:q_{i}\" 1.000000")
+print(" ".join(parts))
+' "$1"
+}
+
+link_spillover_tap() {
+    local attempt
+    for attempt in 1 2 3 4 5; do
+        if pw-link "effect_output.t2-151-speakers:output_SL" "echo_show_sub:playback_FL" >/dev/null 2>&1 \
+            && pw-link "effect_output.t2-151-speakers:output_SR" "echo_show_sub:playback_FR" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 0.2
+    done
+    return 1
 }
 
 generate_config() {
-    local hp_f lp_f delay_s max_delay_s synth_floor gain_pos gain_neg spill_rms_node spill_node spill_ref_node
+    local hp_f lp_f max_delay_s synth_floor gain_pos gain_neg sub_eq
     hp_f="$(fmt_float "$HP_HZ")"
     lp_f="$(fmt_float "$LP_HZ")"
-    delay_s="$(ms_to_sec "$DELAY_MS")"
     max_delay_s="$(ms_to_sec "${MAX_DELAY_MS:-10000}")"
     synth_floor="$(python3 -c 'import sys; hp=float(sys.argv[1]); print(f"{max(10.0, min(25.0, hp)):.6f}")' "$HP_HZ")"
     read -r gain_pos gain_neg < <(polarity_gains "$GAIN_DB" "$POLARITY")
-    spill_rms_node=""
-    spill_node=""
-    spill_ref_node=""
-    if [[ "$MODE" == "spillover" ]]; then
-        spill_rms_node="$(spillover_rms_node "$THRESHOLD_DB" "$HP_HZ" "$LP_HZ")"
-        spill_node="$(spillover_mb_node "$THRESHOLD_DB" "$LP_HZ" "spill_comp" 0)"
-        spill_ref_node="$(spillover_mb_node "$THRESHOLD_DB" "$LP_HZ" "spill_ref" 1)"
-    fi
+    sub_eq="$(sub_eq_node "${SUB_EQ_GAINS:-0,0,0,0,0,0,0}")"
 
     local top_nodes top_links top_inputs top_outputs
     local sub_nodes sub_links sub_inputs sub_outputs
@@ -474,36 +428,24 @@ generate_config() {
                     { type = builtin label = bq_highpass name = hpfL2 control = { "Freq" = $lp_f "Q" = 0.707100 } }
                     { type = builtin label = bq_highpass name = hpfR1 control = { "Freq" = $lp_f "Q" = 0.707100 } }
                     { type = builtin label = bq_highpass name = hpfR2 control = { "Freq" = $lp_f "Q" = 0.707100 } }
-                    { type = builtin label = delay name = top_delayL config = { "max-delay" = $max_delay_s "latency" = 0.000000 } control = { "Delay (s)" = $delay_s "Feedback" = 0.000000 "Feedforward" = 0.000000 } }
-                    { type = builtin label = delay name = top_delayR config = { "max-delay" = $max_delay_s "latency" = 0.000000 } control = { "Delay (s)" = $delay_s "Feedback" = 0.000000 "Feedforward" = 0.000000 } }
 EOF
 )
         top_links=$(cat <<'EOF'
                     { output = "hpfL1:Out" input = "hpfL2:In" }
                     { output = "hpfR1:Out" input = "hpfR2:In" }
-                    { output = "hpfL2:Out" input = "top_delayL:In" }
-                    { output = "hpfR2:Out" input = "top_delayR:In" }
 EOF
 )
         top_inputs='[ "hpfL1:In" "hpfR1:In" ]'
-        top_outputs='[ "top_delayL:Out" "top_delayR:Out" ]'
+        top_outputs='[ "hpfL2:Out" "hpfR2:Out" ]'
     else
-        top_nodes=$(cat <<EOF
-$spill_rms_node
-$spill_node
-                    { type = builtin label = delay name = top_delayL config = { "max-delay" = $max_delay_s "latency" = 0.000000 } control = { "Delay (s)" = $delay_s "Feedback" = 0.000000 "Feedforward" = 0.000000 } }
-                    { type = builtin label = delay name = top_delayR config = { "max-delay" = $max_delay_s "latency" = 0.000000 } control = { "Delay (s)" = $delay_s "Feedback" = 0.000000 "Feedforward" = 0.000000 } }
+        top_nodes=$(cat <<'EOF'
+                    { type = builtin label = copy name = top_passL }
+                    { type = builtin label = copy name = top_passR }
 EOF
 )
-        top_links=$(cat <<'EOF'
-                    { output = "rms_lim:out_l"    input = "spill_comp:in_l" }
-                    { output = "rms_lim:out_r"    input = "spill_comp:in_r" }
-                    { output = "spill_comp:out_l" input = "top_delayL:In" }
-                    { output = "spill_comp:out_r" input = "top_delayR:In" }
-EOF
-)
-        top_inputs='[ "rms_lim:in_l" "rms_lim:in_r" ]'
-        top_outputs='[ "top_delayL:Out" "top_delayR:Out" ]'
+        top_links=""
+        top_inputs='[ "top_passL:In" "top_passR:In" ]'
+        top_outputs='[ "top_passL:Out" "top_passR:Out" ]'
     fi
 
     local sub_tail_nodes sub_tail_links
@@ -514,6 +456,7 @@ EOF
                     { type = builtin label = invert name = sub_invR }
                     { type = builtin label = mixer  name = sub_gainL control = { "Gain 1" = $gain_pos "Gain 2" = $gain_neg } }
                     { type = builtin label = mixer  name = sub_gainR control = { "Gain 1" = $gain_pos "Gain 2" = $gain_neg } }
+$sub_eq
                     { type = builtin label = delay  name = sub_delayL config = { "max-delay" = $max_delay_s "latency" = 0.000000 } control = { "Delay (s)" = 0.000000 "Feedback" = 0.000000 "Feedforward" = 0.000000 } }
                     { type = builtin label = delay  name = sub_delayR config = { "max-delay" = $max_delay_s "latency" = 0.000000 } control = { "Delay (s)" = 0.000000 "Feedback" = 0.000000 "Feedforward" = 0.000000 } }
                     {
@@ -531,8 +474,10 @@ EOF
                     { output = "sub_preR:Out"   input = "sub_gainR:In 1" }
                     { output = "sub_preR:Out"   input = "sub_invR:In" }
                     { output = "sub_invR:Out"   input = "sub_gainR:In 2" }
-                    { output = "sub_gainL:Out"  input = "sub_delayL:In" }
-                    { output = "sub_gainR:Out"  input = "sub_delayR:In" }
+                    { output = "sub_gainL:Out"  input = "sub_eq:in_l" }
+                    { output = "sub_gainR:Out"  input = "sub_eq:in_r" }
+                    { output = "sub_eq:out_l"   input = "sub_delayL:In" }
+                    { output = "sub_eq:out_r"   input = "sub_delayR:In" }
                     { output = "sub_delayL:Out" input = "sub_lim:in_1" }
                     { output = "sub_delayR:Out" input = "sub_lim:in_2" }
 EOF
@@ -585,9 +530,8 @@ EOF
 )
         fi
 
-        if [[ "$MODE" == "crossover" ]]; then
-            if [[ "$SYNTH" -eq 0 ]]; then
-                sub_nodes=$(cat <<EOF
+        if [[ "$SYNTH" -eq 0 ]]; then
+            sub_nodes=$(cat <<EOF
                     { type = builtin label = mixer       name = mono_sum control = { "Gain 1" = 0.500000 "Gain 2" = 0.500000 } }
                     { type = builtin label = bq_highpass name = sub_hp1  control = { "Freq" = $hp_f "Q" = 0.707100 } }
                     { type = builtin label = bq_highpass name = sub_hp2  control = { "Freq" = $hp_f "Q" = 0.707100 } }
@@ -596,7 +540,7 @@ EOF
 $sub_tail_nodes
 EOF
 )
-                sub_links=$(cat <<EOF
+            sub_links=$(cat <<EOF
                     { output = "mono_sum:Out" input = "sub_hp1:In" }
                     { output = "sub_hp1:Out"  input = "sub_hp2:In" }
                     { output = "sub_hp2:Out"  input = "sub_lp1:In" }
@@ -605,8 +549,8 @@ EOF
 $sub_tail_links
 EOF
 )
-            else
-                sub_nodes=$(cat <<EOF
+        else
+            sub_nodes=$(cat <<EOF
                     { type = builtin label = mixer       name = mono_sum control = { "Gain 1" = 0.500000 "Gain 2" = 0.500000 } }
                     { type = builtin label = copy        name = sub_src }
                     { type = builtin label = bq_highpass name = sub_hp1  control = { "Freq" = $hp_f "Q" = 0.707100 } }
@@ -617,7 +561,7 @@ $synth_nodes
 $sub_tail_nodes
 EOF
 )
-                sub_links=$(cat <<EOF
+            sub_links=$(cat <<EOF
                     { output = "mono_sum:Out" input = "sub_src:In" }
                     { output = "sub_src:Out"  input = "sub_hp1:In" }
                     { output = "sub_hp1:Out"  input = "sub_hp2:In" }
@@ -629,81 +573,8 @@ $synth_links
 $sub_tail_links
 EOF
 )
-            fi
-            sub_inputs='[ "mono_sum:In 1" "mono_sum:In 2" ]'
-        else
-            local spill_sub_base_nodes spill_sub_base_links
-            spill_sub_base_nodes=$(cat <<EOF
-                    { type = builtin label = copy        name = loL }
-                    { type = builtin label = copy        name = loR }
-$spill_ref_node
-$spill_rms_node
-$spill_node
-                    { type = builtin label = invert      name = invL }
-                    { type = builtin label = invert      name = invR }
-                    { type = builtin label = mixer       name = diffL    control = { "Gain 1" = 1.000000 "Gain 2" = 1.000000 } }
-                    { type = builtin label = mixer       name = diffR    control = { "Gain 1" = 1.000000 "Gain 2" = 1.000000 } }
-                    { type = builtin label = mixer       name = mono_sum control = { "Gain 1" = 0.500000 "Gain 2" = 0.500000 } }
-                    { type = builtin label = bq_highpass name = sub_hp1  control = { "Freq" = $hp_f "Q" = 0.707100 } }
-                    { type = builtin label = bq_highpass name = sub_hp2  control = { "Freq" = $hp_f "Q" = 0.707100 } }
-                    { type = builtin label = bq_lowpass  name = sub_lp1  control = { "Freq" = $lp_f "Q" = 0.707100 } }
-                    { type = builtin label = bq_lowpass  name = sub_lp2  control = { "Freq" = $lp_f "Q" = 0.707100 } }
-EOF
-)
-            spill_sub_base_links=$(cat <<'EOF'
-                    { output = "loL:Out"          input = "spill_ref:in_l" }
-                    { output = "loR:Out"          input = "spill_ref:in_r" }
-                    { output = "loL:Out"          input = "rms_lim:in_l" }
-                    { output = "loR:Out"          input = "rms_lim:in_r" }
-                    { output = "rms_lim:out_l"    input = "spill_comp:in_l" }
-                    { output = "rms_lim:out_r"    input = "spill_comp:in_r" }
-                    { output = "spill_ref:out_l"  input = "diffL:In 1" }
-                    { output = "spill_comp:out_l" input = "invL:In" }
-                    { output = "invL:Out"         input = "diffL:In 2" }
-                    { output = "spill_ref:out_r"  input = "diffR:In 1" }
-                    { output = "spill_comp:out_r" input = "invR:In" }
-                    { output = "invR:Out"         input = "diffR:In 2" }
-                    { output = "diffL:Out"        input = "mono_sum:In 1" }
-                    { output = "diffR:Out"        input = "mono_sum:In 2" }
-                    { output = "mono_sum:Out"     input = "sub_hp1:In" }
-                    { output = "sub_hp1:Out"      input = "sub_hp2:In" }
-                    { output = "sub_hp2:Out"      input = "sub_lp1:In" }
-                    { output = "sub_lp1:Out"      input = "sub_lp2:In" }
-EOF
-)
-            if [[ "$SYNTH" -eq 0 ]]; then
-                sub_nodes=$(cat <<EOF
-$spill_sub_base_nodes
-$sub_tail_nodes
-EOF
-)
-                sub_links=$(cat <<EOF
-$spill_sub_base_links
-                    { output = "sub_lp2:Out" input = "sub_split:In" }
-$sub_tail_links
-EOF
-)
-            else
-                sub_nodes=$(cat <<EOF
-$spill_sub_base_nodes
-                    { type = builtin label = mixer name = synth_in_mix control = { "Gain 1" = 0.500000 "Gain 2" = 0.500000 } }
-$synth_nodes
-$sub_tail_nodes
-EOF
-)
-                sub_links=$(cat <<EOF
-$spill_sub_base_links
-                    { output = "sub_lp2:Out"      input = "sub_recombine:In 1" }
-                    { output = "loL:Out"          input = "synth_in_mix:In 1" }
-                    { output = "loR:Out"          input = "synth_in_mix:In 2" }
-                    { output = "synth_in_mix:Out" input = "synth_lp1:In" }
-$synth_links
-$sub_tail_links
-EOF
-)
-            fi
-            sub_inputs='[ "loL:In" "loR:In" ]'
         fi
+        sub_inputs='[ "mono_sum:In 1" "mono_sum:In 2" ]'
     else
         if [[ "$SYNTH" -eq 1 ]]; then
             synth_nodes=$(cat <<EOF
@@ -746,9 +617,8 @@ EOF
 )
         fi
 
-        if [[ "$MODE" == "crossover" ]]; then
-            if [[ "$SYNTH" -eq 0 ]]; then
-                sub_nodes=$(cat <<EOF
+        if [[ "$SYNTH" -eq 0 ]]; then
+            sub_nodes=$(cat <<EOF
                     { type = builtin label = bq_highpass name = sub_hpL1 control = { "Freq" = $hp_f "Q" = 0.707100 } }
                     { type = builtin label = bq_highpass name = sub_hpL2 control = { "Freq" = $hp_f "Q" = 0.707100 } }
                     { type = builtin label = bq_highpass name = sub_hpR1 control = { "Freq" = $hp_f "Q" = 0.707100 } }
@@ -760,7 +630,7 @@ EOF
 $sub_tail_nodes
 EOF
 )
-                sub_links=$(cat <<EOF
+            sub_links=$(cat <<EOF
                     { output = "sub_hpL1:Out" input = "sub_hpL2:In" }
                     { output = "sub_hpL2:Out" input = "sub_lpL1:In" }
                     { output = "sub_lpL1:Out" input = "sub_lpL2:In" }
@@ -772,9 +642,9 @@ EOF
 $sub_tail_links
 EOF
 )
-                sub_inputs='[ "sub_hpL1:In" "sub_hpR1:In" ]'
-            else
-                sub_nodes=$(cat <<EOF
+            sub_inputs='[ "sub_hpL1:In" "sub_hpR1:In" ]'
+        else
+            sub_nodes=$(cat <<EOF
                     { type = builtin label = copy        name = sub_srcL }
                     { type = builtin label = copy        name = sub_srcR }
                     { type = builtin label = bq_highpass name = sub_hpL1 control = { "Freq" = $hp_f "Q" = 0.707100 } }
@@ -789,7 +659,7 @@ $synth_nodes
 $sub_tail_nodes
 EOF
 )
-                sub_links=$(cat <<EOF
+            sub_links=$(cat <<EOF
                     { output = "sub_srcL:Out" input = "sub_hpL1:In" }
                     { output = "sub_hpL1:Out" input = "sub_hpL2:In" }
                     { output = "sub_hpL2:Out" input = "sub_lpL1:In" }
@@ -806,89 +676,11 @@ $synth_links
 $sub_tail_links
 EOF
 )
-                sub_inputs='[ "sub_srcL:In" "sub_srcR:In" ]'
-            fi
-        else
-            local spill_sub_base_nodes spill_sub_base_links
-            spill_sub_base_nodes=$(cat <<EOF
-                    { type = builtin label = copy        name = loL }
-                    { type = builtin label = copy        name = loR }
-$spill_ref_node
-$spill_rms_node
-$spill_node
-                    { type = builtin label = invert      name = invL }
-                    { type = builtin label = invert      name = invR }
-                    { type = builtin label = mixer       name = diffL    control = { "Gain 1" = 1.000000 "Gain 2" = 1.000000 } }
-                    { type = builtin label = mixer       name = diffR    control = { "Gain 1" = 1.000000 "Gain 2" = 1.000000 } }
-                    { type = builtin label = bq_highpass name = sub_hpL1 control = { "Freq" = $hp_f "Q" = 0.707100 } }
-                    { type = builtin label = bq_highpass name = sub_hpL2 control = { "Freq" = $hp_f "Q" = 0.707100 } }
-                    { type = builtin label = bq_highpass name = sub_hpR1 control = { "Freq" = $hp_f "Q" = 0.707100 } }
-                    { type = builtin label = bq_highpass name = sub_hpR2 control = { "Freq" = $hp_f "Q" = 0.707100 } }
-                    { type = builtin label = bq_lowpass  name = sub_lpL1 control = { "Freq" = $lp_f "Q" = 0.707100 } }
-                    { type = builtin label = bq_lowpass  name = sub_lpL2 control = { "Freq" = $lp_f "Q" = 0.707100 } }
-                    { type = builtin label = bq_lowpass  name = sub_lpR1 control = { "Freq" = $lp_f "Q" = 0.707100 } }
-                    { type = builtin label = bq_lowpass  name = sub_lpR2 control = { "Freq" = $lp_f "Q" = 0.707100 } }
-EOF
-)
-            spill_sub_base_links=$(cat <<'EOF'
-                    { output = "loL:Out"          input = "spill_ref:in_l" }
-                    { output = "loR:Out"          input = "spill_ref:in_r" }
-                    { output = "loL:Out"          input = "rms_lim:in_l" }
-                    { output = "loR:Out"          input = "rms_lim:in_r" }
-                    { output = "rms_lim:out_l"    input = "spill_comp:in_l" }
-                    { output = "rms_lim:out_r"    input = "spill_comp:in_r" }
-                    { output = "spill_ref:out_l"  input = "diffL:In 1" }
-                    { output = "spill_comp:out_l" input = "invL:In" }
-                    { output = "invL:Out"         input = "diffL:In 2" }
-                    { output = "spill_ref:out_r"  input = "diffR:In 1" }
-                    { output = "spill_comp:out_r" input = "invR:In" }
-                    { output = "invR:Out"         input = "diffR:In 2" }
-                    { output = "diffL:Out"        input = "sub_hpL1:In" }
-                    { output = "sub_hpL1:Out"     input = "sub_hpL2:In" }
-                    { output = "sub_hpL2:Out"     input = "sub_lpL1:In" }
-                    { output = "sub_lpL1:Out"     input = "sub_lpL2:In" }
-                    { output = "diffR:Out"        input = "sub_hpR1:In" }
-                    { output = "sub_hpR1:Out"     input = "sub_hpR2:In" }
-                    { output = "sub_hpR2:Out"     input = "sub_lpR1:In" }
-                    { output = "sub_lpR1:Out"     input = "sub_lpR2:In" }
-EOF
-)
-            if [[ "$SYNTH" -eq 0 ]]; then
-                sub_nodes=$(cat <<EOF
-$spill_sub_base_nodes
-$sub_tail_nodes
-EOF
-)
-                sub_links=$(cat <<EOF
-$spill_sub_base_links
-                    { output = "sub_lpL2:Out" input = "sub_preL:In" }
-                    { output = "sub_lpR2:Out" input = "sub_preR:In" }
-$sub_tail_links
-EOF
-)
-            else
-                sub_nodes=$(cat <<EOF
-$spill_sub_base_nodes
-$synth_nodes
-$sub_tail_nodes
-EOF
-)
-                sub_links=$(cat <<EOF
-$spill_sub_base_links
-                    { output = "sub_lpL2:Out" input = "sub_recombineL:In 1" }
-                    { output = "sub_lpR2:Out" input = "sub_recombineR:In 1" }
-                    { output = "loL:Out"      input = "synth_lpL1:In" }
-                    { output = "loR:Out"      input = "synth_lpR1:In" }
-$synth_links
-$sub_tail_links
-EOF
-)
-            fi
-            sub_inputs='[ "loL:In" "loR:In" ]'
+            sub_inputs='[ "sub_srcL:In" "sub_srcR:In" ]'
         fi
     fi
 
-    local sub_desc master_desc combine_comp="true"
+    local sub_desc master_desc combine_comp="true" combine_rules
     if [[ "${JACK:-0}" -eq 1 ]]; then
         sub_desc="Headphone Jack Sub ($HP_HZ-$LP_HZ Hz)"
         master_desc="MBP + Jack Sub 2.1"
@@ -898,6 +690,33 @@ EOF
     fi
     if [[ "${AUTO_SYNC:-0}" -eq 1 ]]; then
         combine_comp="false"
+    fi
+    if [[ "$MODE" == "crossover" ]]; then
+        combine_rules=$(cat <<'EOF'
+                {
+                    matches = [
+                        { media.class = "Audio/Sink" node.name = "mbp_top_echo" }
+                    ]
+                    actions = { create-stream = {} }
+                }
+                {
+                    matches = [
+                        { media.class = "Audio/Sink" node.name = "echo_show_sub" }
+                    ]
+                    actions = { create-stream = {} }
+                }
+EOF
+)
+    else
+        combine_rules=$(cat <<'EOF'
+                {
+                    matches = [
+                        { media.class = "Audio/Sink" node.name = "mbp_top_echo" }
+                    ]
+                    actions = { create-stream = {} }
+                }
+EOF
+)
     fi
 
     cat >"$CONF_FILE" <<EOF
@@ -993,18 +812,7 @@ $sub_links
                 stream.dont-remix = true
             }
             stream.rules = [
-                {
-                    matches = [
-                        { media.class = "Audio/Sink" node.name = "mbp_top_echo" }
-                    ]
-                    actions = { create-stream = {} }
-                }
-                {
-                    matches = [
-                        { media.class = "Audio/Sink" node.name = "echo_show_sub" }
-                    ]
-                    actions = { create-stream = {} }
-                }
+$combine_rules
             ]
         }
     }
@@ -1081,7 +889,7 @@ cmd_on() {
     SYNC_DEADBAND_MS="2.0"
     POLARITY="1"
     SYNTH="0"
-    THRESHOLD_DB="0.0"
+    SUB_EQ_GAINS="0,0,0,0,0,0,0"
     JACK="0"
     MONO="1"
     MONO_SET="0"
@@ -1148,9 +956,9 @@ cmd_on() {
                 POLARITY="-1"; shift ;;
             --synth)
                 SYNTH="1"; shift ;;
-            --threshold)
-                [[ $# -ge 2 ]] || die "--threshold requires a value"
-                THRESHOLD_DB="$2"; shift 2 ;;
+            --sub-eq)
+                [[ $# -ge 2 ]] || die "--sub-eq requires a value"
+                SUB_EQ_GAINS="$2"; shift 2 ;;
             --jack)
                 JACK="1"; shift ;;
             --jack-device)
@@ -1216,6 +1024,7 @@ if not math.isfinite(iv) or iv <= 0:
 if not math.isfinite(db) or db < 0:
     sys.exit(2)
 ' "$SYNC_INTERVAL" "$SYNC_DEADBAND_MS" || die "Invalid --sync-interval '$SYNC_INTERVAL' (>0s) or --sync-deadband '$SYNC_DEADBAND_MS' (>=0ms)"
+    sub_eq_gains_valid "$SUB_EQ_GAINS" || die "Invalid --sub-eq '$SUB_EQ_GAINS' (expected 7 comma-separated dB values for 20,40,60,80,120,160,200 Hz)"
     if [[ -n "$CAL_PAIRS" ]]; then
         python3 -c 'import sys; p=int(sys.argv[1]); sys.exit(0 if 1 <= p <= 15 else 1)' "$CAL_PAIRS" \
             || die "Invalid --pairs '$CAL_PAIRS' (expected integer 1..15)"
@@ -1338,9 +1147,15 @@ if not math.isfinite(db) or db < 0:
     fi
 
     if [[ "$DRY_RUN" -eq 0 ]]; then
-        local laptop_id echo_id
-        laptop_id="$(find_node_id "$LAPTOP_SINK")"
-        [[ -n "$laptop_id" ]] || die "Laptop sink '$LAPTOP_SINK' not found in PipeWire"
+        local laptop_id echo_id i
+        # The DSP graph is created by a PipeWire drop-in at startup; wait for it
+        # to appear (it can lag the user session by a moment after a reboot).
+        for ((i = 0; i < 50; i++)); do
+            laptop_id="$(find_node_id "$LAPTOP_SINK")"
+            [[ -n "$laptop_id" ]] && break
+            sleep 0.1
+        done
+        [[ -n "$laptop_id" ]] || die "Laptop sink '$LAPTOP_SINK' not found in PipeWire (is the DSP graph drop-in installed? run ./apply.sh)"
         echo_id="$(find_node_id "$ECHO_SINK")"
         [[ -n "$echo_id" ]] || die "Subwoofer sink '$ECHO_SINK' not found in PipeWire"
     fi
@@ -1363,7 +1178,6 @@ if not math.isfinite(db) or db < 0:
         echo "  Band:       $HP_HZ Hz - $LP_HZ Hz (synth=$SYNTH)"
         echo "  Gain:       $GAIN_DB dB (polarity=$POLARITY)"
         echo "  Delay:      $DELAY_MS ms (offsets: laptop=${LAPTOP_OFFSET_MS}ms sub=${SUB_OFFSET_MS}ms)"
-        echo "  Threshold:  $THRESHOLD_DB dB"
         echo "  Laptop:     $LAPTOP_SINK"
         if [[ "$JACK" -eq 1 ]]; then
             echo "  Output:     jack ($JACK_ALSA_PATH -> $ECHO_SINK)"
@@ -1441,6 +1255,13 @@ if not math.isfinite(db) or db < 0:
         exit 1
     fi
 
+    if [[ "$MODE" == "spillover" ]]; then
+        local spk_split_id
+        spk_split_id="$(find_node_id "spk_split")"
+        [[ -n "$spk_split_id" ]] || die "spk_split node not found (is the speaker-split drop-in installed?)"
+        link_spillover_tap || die "Failed to link spillover tap (spk_split monitor -> echo_show_sub)"
+    fi
+
     if [[ "$AUTO_SYNC" -eq 1 ]]; then
         start_sync_loop "$new_pid"
         sleep 0.3
@@ -1480,6 +1301,7 @@ if not math.isfinite(db) or db < 0:
         echo "  Gain:       $GAIN_DB dB (polarity=$POLARITY) | Laptop delay: $DELAY_MS ms"
     fi
     echo "  Offsets:    laptop=${LAPTOP_OFFSET_MS} ms | sub=${SUB_OFFSET_MS} ms (ProcessLatency)"
+    echo "  Sub EQ:     ${SUB_EQ_GAINS:-0,0,0,0,0,0,0} dB (20/40/60/80/120/160/200 Hz)"
     if [[ "$AUTO_SYNC" -eq 1 ]]; then
         echo "  Auto-Sync:  loop (PID $(cat "$SYNC_PID_FILE" 2>/dev/null || echo '?'), interval=${SYNC_INTERVAL}s, deadband=${SYNC_DEADBAND_MS}ms)"
     else
@@ -1522,7 +1344,7 @@ cmd_status() {
         echo "  Band:       $HP_HZ Hz - $LP_HZ Hz (synth=$SYNTH)"
         echo "  Gain:       $GAIN_DB dB (polarity=$POLARITY)"
         echo "  Delay:      $DELAY_MS ms (offsets: laptop=${LAPTOP_OFFSET_MS:-0.0}ms sub=${SUB_OFFSET_MS:-0.0}ms)"
-        echo "  Threshold:  $THRESHOLD_DB dB"
+        echo "  Sub EQ:     ${SUB_EQ_GAINS:-0,0,0,0,0,0,0} dB (20/40/60/80/120/160/200 Hz)"
         echo "  Laptop:     $LAPTOP_SINK"
         if [[ "${JACK:-0}" -eq 1 ]]; then
             echo "  Output:     jack (${JACK_ALSA_PATH:-$DEFAULT_JACK_ALSA_PATH})"
@@ -1578,41 +1400,20 @@ cmd_gain() {
     echo "Updated Echo Show gain to $GAIN_DB dB (linear=$gain_lin, polarity=$POLARITY)"
 }
 
-cmd_threshold() {
-    [[ $# -ge 1 ]] || die "Usage: $0 threshold <dB>"
+cmd_sub_eq() {
+    [[ $# -ge 1 ]] || die "Usage: $0 sub-eq <g20,g40,g60,g80,g120,g160,g200> (dB)"
     is_running || die "Echo Show 2.1 pipeline is not running"
     load_state
-    [[ "$MODE" == "spillover" ]] || die "threshold only applies in --mode spillover (current mode: $MODE)"
-    python3 -c 'import math, sys; sys.exit(0 if math.isfinite(float(sys.argv[1])) else 1)' "$1" \
-        || die "Invalid threshold '$1' (must be a finite number in dB)"
-    THRESHOLD_DB="$1"
+    sub_eq_gains_valid "$1" || die "Invalid sub-eq '$1' (expected 7 comma-separated dB values for 20,40,60,80,120,160,200 Hz)"
+    SUB_EQ_GAINS="$1"
 
-    local top_id sub_id rms_al als=() params idx
-    top_id="$(find_node_id "mbp_top_echo")"
+    local sub_id params
     sub_id="$(find_node_id "echo_show_sub")"
-    [[ -n "$top_id" ]] || die "mbp_top_echo node not found"
     [[ -n "$sub_id" ]] || die "echo_show_sub node not found"
-
-    rms_al="$(spillover_rms_threshold "$THRESHOLD_DB")"
-    read -r -a als < <(spillover_band_thresholds "$THRESHOLD_DB" "$LP_HZ")
-    params=" \"rms_lim:al\" $rms_al"
-    for idx in 0 1 2 3 4 5 6 7; do
-        params+=" \"spill_comp:al_${idx}\" ${als[$idx]}"
-    done
-
-    pw-cli set-param "$top_id" Props "{ params = [$params ] }" >/dev/null
-    pw-cli set-param "$sub_id" Props "{ params = [$params ] }" >/dev/null
+    params="$(sub_eq_params "$SUB_EQ_GAINS")"
+    pw-cli set-param "$sub_id" Props "{ params = [ $params ] }" >/dev/null
     save_state
-
-    python3 - "$THRESHOLD_DB" "$rms_al" "${als[@]}" <<'PY'
-import math, sys
-thr = float(sys.argv[1])
-rms_db = 20.0 * math.log10(float(sys.argv[2]))
-band_dbs = [20.0 * math.log10(float(v)) for v in sys.argv[3:]]
-print(f"Updated spillover threshold trim to {thr:+.1f} dB")
-print(f"  RMS limiter: {rms_db:.1f} dBFS (250 ms atk / 1000 ms rel, 4:1)")
-print("  Bands (dBFS): " + "  ".join(f"b{i}={d:.1f}" for i, d in enumerate(band_dbs)))
-PY
+    echo "Updated sub EQ (dB): 20/40/60/80/120/160/200 Hz = $SUB_EQ_GAINS"
 }
 
 cmd_delay() {
@@ -1635,11 +1436,11 @@ if not math.isfinite(d) or d < 0 or d > m:
     DELAY_MS="$1"
 
     local top_id delay_s
-    top_id="$(find_node_id "mbp_top_echo")"
-    [[ -n "$top_id" ]] || die "mbp_top_echo node not found"
+    top_id="$(find_node_id "$LAPTOP_SINK")"
+    [[ -n "$top_id" ]] || die "Laptop sink '$LAPTOP_SINK' node not found"
     delay_s="$(ms_to_sec "$DELAY_MS")"
 
-    pw-cli set-param "$top_id" Props "{ params = [ \"top_delayL:Delay (s)\" $delay_s \"top_delayR:Delay (s)\" $delay_s ] }" >/dev/null
+    pw-cli set-param "$top_id" Props "{ params = [ \"top_delayW_L:Delay (s)\" $delay_s \"top_delayW_R:Delay (s)\" $delay_s \"top_delayT_L:Delay (s)\" $delay_s \"top_delayT_R:Delay (s)\" $delay_s ] }" >/dev/null
     save_state
     echo "Updated laptop sync delay to $DELAY_MS ms (${delay_s}s)"
 }
@@ -1820,6 +1621,7 @@ while running:
         sub_node = nodes.get(echo_sink) if echo_sink else None
         top_br = nodes.get("mbp_top_echo")
         sub_br = nodes.get("echo_show_sub")
+        mode = st.get("MODE", "crossover")
 
         if top_br and sub_br and lap_node and sub_node:
             lap_raw = input_lat_ms(lap_node, quantum, rate)
@@ -1829,10 +1631,13 @@ while running:
                 if echo_sink.startswith("bluez_output.") and sub_raw < 1.0:
                     pass
                 else:
-                    # echo_show_sub always terminates in sub_lim (fastLookaheadLimiter = 5.0 ms lookahead)
+                    # echo_show_sub always terminates in sub_lim (fastLookaheadLimiter = 5.0 ms lookahead).
+                    # In spillover mode the sub is fed by the main graph spillover tap, so the
+                    # sub path also includes the main graph latency up to that tap (lap_raw - 5 ms
+                    # of wlim/tlim lookahead), making sub_lv2_ms = lap_raw.
                     sub_lim_samples = int(round(0.005 * rate))
                     top_lv2_ms = 0.0
-                    sub_lv2_ms = 5.0
+                    sub_lv2_ms = 5.0 if mode == "crossover" else lap_raw
                     lap_total = lap_raw + top_lv2_ms + lap_off
                     sub_total = sub_raw + sub_lv2_ms + sub_off
                     diff = sub_total - lap_total
@@ -1853,7 +1658,8 @@ while running:
                         s_sub = f"{target_sub / 1000.0:.6f}"
                         top_id = top_br["id"]
                         sub_id = sub_br["id"]
-                        set_param(top_id, "Props", f"{{ params = [ \"top_delayL:Delay (s)\" {s_top} \"top_delayR:Delay (s)\" {s_top} ] }}")
+                        lap_id = lap_node["id"]
+                        set_param(lap_id, "Props", f"{{ params = [ \"top_delayW_L:Delay (s)\" {s_top} \"top_delayW_R:Delay (s)\" {s_top} \"top_delayT_L:Delay (s)\" {s_top} \"top_delayT_R:Delay (s)\" {s_top} ] }}")
                         set_param(sub_id, "Props", f"{{ params = [ \"sub_delayL:Delay (s)\" {s_sub} \"sub_delayR:Delay (s)\" {s_sub} ] }}")
                         set_param(top_id, "ProcessLatency", f"{{ rate = {top_proc_samples} ns = 0 }}")
                         set_param(sub_id, "ProcessLatency", f"{{ rate = {sub_proc_samples} ns = {sub_off_ns} }}")
@@ -1893,7 +1699,7 @@ print_latency_once() {
     pw-dump 2>/dev/null | python3 -c '
 import json, sys
 
-laptop_name, sub_name, lap_off_s, sub_off_s, delay_s, auto_sync_s = sys.argv[1:7]
+laptop_name, sub_name, lap_off_s, sub_off_s, delay_s, auto_sync_s, mode = sys.argv[1:8]
 lap_off_cfg = float(lap_off_s or 0.0)
 sub_off_cfg = float(sub_off_s or 0.0)
 manual_delay = float(delay_s or 0.0)
@@ -2054,8 +1860,9 @@ if sub_br:
 else:
     print(f"  Branch:     echo_show_sub  not running  (configured offset={sub_off_cfg:.1f} ms)")
 
-eff_top = top_tot[1] if (top_br and top_tot[1] is not None) else (lap_raw[1] + lap_off_cfg if lap_raw[1] is not None else None)
-eff_sub = sub_tot[1] if (sub_br and sub_tot[1] is not None) else (sub_raw[1] + sub_off_cfg if sub_raw[1] is not None else None)
+sub_lv2_ms = 5.0 if mode == "crossover" else (lap_raw[1] if lap_raw[1] is not None else 0.0)
+eff_top = (lap_raw[1] + (top_tot[1] if (top_br and top_tot[1] is not None) else 0.0) + lap_off_cfg) if lap_raw[1] is not None else None
+eff_sub = (sub_raw[1] + sub_lv2_ms + sub_off_cfg) if sub_raw[1] is not None else None
 
 if auto_sync:
     print("Auto-Sync (continuous loop, combine.latency-compensate=false):")
@@ -2064,7 +1871,7 @@ if auto_sync:
             print("  Waiting:    Bluetooth sink reports 0.0 ms until A2DP playback starts")
         else:
             l_tot = lap_raw[1] + lap_off_cfg
-            s_tot = sub_raw[1] + (5.0 if sub_br else 0.0) + sub_off_cfg
+            s_tot = sub_raw[1] + sub_lv2_ms + sub_off_cfg
             diff_ms = s_tot - l_tot
             if abs(diff_ms) < 0.05:
                 print(f"  In sync:    laptop={l_tot:.1f} ms  sub={s_tot:.1f} ms  (0.0 ms delay)")
@@ -2098,7 +1905,7 @@ else:
     print(f"  state={comb_state}  reported_upstream={fmt_range(comb_lat)}")
     if comb_state != "running":
         print("  Note: PipeWire updates upstream lip-sync latency once an audio/video stream plays")
-' "${LAPTOP_SINK:-$DEFAULT_LAPTOP_SINK}" "${ECHO_SINK:-}" "${LAPTOP_OFFSET_MS:-0.0}" "${SUB_OFFSET_MS:-0.0}" "${DELAY_MS:-0.0}" "${AUTO_SYNC:-0}"
+' "${LAPTOP_SINK:-$DEFAULT_LAPTOP_SINK}" "${ECHO_SINK:-}" "${LAPTOP_OFFSET_MS:-0.0}" "${SUB_OFFSET_MS:-0.0}" "${DELAY_MS:-0.0}" "${AUTO_SYNC:-0}" "${MODE:-crossover}"
     if [[ "${AUTO_SYNC:-0}" -eq 1 ]]; then
         if is_sync_running; then
             echo "Sync Loop:  RUNNING (PID $(cat "$SYNC_PID_FILE"), interval=${SYNC_INTERVAL:-1.0}s, deadband=${SYNC_DEADBAND_MS:-2.0}ms)"
@@ -2293,12 +2100,16 @@ if not math.isfinite(v) or v < 0.05 or v > 1.0:
 ' "$pairs" "$vol" || die "Invalid --pairs '$pairs' (1..15) or --volume '$vol' (0.05..1.0)"
 
     load_state
-    local master_id top_id sub_id mic_id
+    local master_id top_id sub_id mic_id graph_id laptop_alsa
     master_id="$(find_node_id "mbp_echo_21")"
-    top_id="$(find_node_id "mbp_top_echo")"
+    laptop_alsa="$(find_laptop_alsa_sink)"
+    [[ -n "$laptop_alsa" ]] || die "Laptop ALSA speaker sink not found"
+    top_id="$(find_node_id "$laptop_alsa")"
+    graph_id="$(find_node_id "$LAPTOP_SINK")"
     sub_id="$(find_node_id "echo_show_sub")"
     [[ -n "$master_id" ]] || die "mbp_echo_21 node not found"
-    [[ -n "$top_id" ]] || die "mbp_top_echo node not found"
+    [[ -n "$top_id" ]] || die "Laptop speaker sink '$laptop_alsa' node not found"
+    [[ -n "$graph_id" ]] || die "Laptop sink '$LAPTOP_SINK' node not found"
     [[ -n "$sub_id" ]] || die "echo_show_sub node not found"
 
     mic_id="$(find_node_id "$mic_target")"
@@ -2343,16 +2154,14 @@ except Exception:
 ' "$master_vol"
     fi
 
-    local saved_al=() saved_rms_al="" cal_spill_zero_params="" cal_spill_restore_params="" idx
-    if [[ "$MODE" == "spillover" ]]; then
-        saved_rms_al="$(spillover_rms_threshold "$THRESHOLD_DB")"
-        read -r -a saved_al < <(spillover_band_thresholds "$THRESHOLD_DB" "$LP_HZ")
-        cal_spill_zero_params=" \"rms_lim:al\" 0.001000"
-        cal_spill_restore_params=" \"rms_lim:al\" $saved_rms_al"
-        for idx in 0 1 2 3 4 5 6 7; do
-            cal_spill_zero_params+=" \"spill_comp:al_${idx}\" 0.001000"
-            cal_spill_restore_params+=" \"spill_comp:al_${idx}\" ${saved_al[$idx]}"
-        done
+    local echo_id="" echo_vol_line="" echo_vol="" echo_was_muted=0
+    echo_id="$(find_node_id "$ECHO_SINK")"
+    if [[ -n "$echo_id" ]]; then
+        echo_vol_line="$(wpctl get-volume "$echo_id" 2>/dev/null || true)"
+        echo_vol="$(awk '{print $2}' <<<"$echo_vol_line")"
+        if grep -qi "MUTED" <<<"$echo_vol_line"; then
+            echo_was_muted=1
+        fi
     fi
 
     _cal_cleanup() {
@@ -2360,17 +2169,18 @@ except Exception:
             kill -INT "$rec_pid" 2>/dev/null || true
             wait "$rec_pid" 2>/dev/null || true
         fi
-        if [[ -n "$cal_spill_restore_params" ]]; then
-            pw-cli set-param "$sub_id" Props "{ params = [$cal_spill_restore_params ] }" >/dev/null 2>&1 || true
-        fi
         wpctl set-mute "$top_id" 0 >/dev/null 2>&1 || true
         wpctl set-mute "$sub_id" 0 >/dev/null 2>&1 || true
+        if [[ -n "$echo_id" ]]; then
+            [[ -n "$echo_vol" ]] && wpctl set-volume "$echo_id" "$echo_vol" >/dev/null 2>&1 || true
+            [[ "$echo_was_muted" -eq 1 ]] && wpctl set-mute "$echo_id" 1 >/dev/null 2>&1 || true
+        fi
         wpctl set-mute "$master_id" "$was_muted" >/dev/null 2>&1 || true
         if [[ "$cal_applied" -eq 0 ]]; then
             if [[ "$was_sync" -eq 1 ]] && ! is_sync_running && is_running; then
                 start_sync_loop "$(cat "$PID_FILE")"
             elif [[ "${AUTO_SYNC:-0}" -eq 0 ]]; then
-                pw-cli set-param "$top_id" Props "{ params = [ \"top_delayL:Delay (s)\" $prev_delay_s \"top_delayR:Delay (s)\" $prev_delay_s ] }" >/dev/null 2>&1 || true
+                pw-cli set-param "$graph_id" Props "{ params = [ \"top_delayW_L:Delay (s)\" $prev_delay_s \"top_delayW_R:Delay (s)\" $prev_delay_s \"top_delayT_L:Delay (s)\" $prev_delay_s \"top_delayT_R:Delay (s)\" $prev_delay_s ] }" >/dev/null 2>&1 || true
             fi
         fi
         rm -f "$play_wav" "$rec_wav" "$ref_npz" "$snap_json" "$result_env"
@@ -2384,11 +2194,12 @@ except Exception:
     fi
     wpctl set-volume "$top_id" 1.0 >/dev/null 2>&1 || true
     wpctl set-volume "$sub_id" 1.0 >/dev/null 2>&1 || true
-    pw-cli set-param "$top_id" Props "{ params = [ \"top_delayL:Delay (s)\" 0.000000 \"top_delayR:Delay (s)\" 0.000000 ] }" >/dev/null 2>&1 || true
-    pw-cli set-param "$sub_id" Props "{ params = [ \"sub_delayL:Delay (s)\" 0.000000 \"sub_delayR:Delay (s)\" 0.000000 ] }" >/dev/null 2>&1 || true
-    if [[ -n "$cal_spill_zero_params" ]]; then
-        pw-cli set-param "$sub_id" Props "{ params = [$cal_spill_zero_params ] }" >/dev/null 2>&1 || true
+    if [[ -n "$echo_id" ]]; then
+        wpctl set-mute "$echo_id" 0 >/dev/null 2>&1 || true
+        wpctl set-volume "$echo_id" 1.0 >/dev/null 2>&1 || true
     fi
+    pw-cli set-param "$graph_id" Props "{ params = [ \"top_delayW_L:Delay (s)\" 0.000000 \"top_delayW_R:Delay (s)\" 0.000000 \"top_delayT_L:Delay (s)\" 0.000000 \"top_delayT_R:Delay (s)\" 0.000000 ] }" >/dev/null 2>&1 || true
+    pw-cli set-param "$sub_id" Props "{ params = [ \"sub_delayL:Delay (s)\" 0.000000 \"sub_delayR:Delay (s)\" 0.000000 ] }" >/dev/null 2>&1 || true
     if [[ "$was_muted" -eq 1 ]]; then
         wpctl set-mute "$master_id" 0 >/dev/null 2>&1 || true
     fi
@@ -2421,13 +2232,16 @@ lap_f0 = max(lp_hz * 1.2, 220.0)
 lap_f1 = min(max(lp_hz * 2.8, 700.0), 1800.0)
 if lap_f1 <= lap_f0 + 50.0:
     lap_f1 = min(lap_f0 + 600.0, 2400.0)
-sub_f1 = max(95.0, min(lp_hz * 0.85, 320.0))
-sub_f0 = min(sub_f1 * 0.75, max(hp_hz * 1.2, 70.0))
-if sub_f0 < 35.0:
-    sub_f0 = min(sub_f1 * 0.75, 50.0)
+# Keep the sub pop in the 100-150 Hz range: the internal mic rolls off below
+# ~100 Hz, and the sub low-pass is at lp_hz, so a higher band gives a much
+# better sub SNR without leaving the sub's passband.
+sub_f1 = max(120.0, min(lp_hz * 0.95, 320.0))
+sub_f0 = max(100.0, min(sub_f1 * 0.85, hp_hz * 1.8))
+if sub_f0 >= sub_f1:
+    sub_f0 = sub_f1 * 0.8
 
-ref_lap = make_chirp(0.025, lap_f0, lap_f1, 0.25 * vol)
-ref_sub = make_chirp(0.030, sub_f0, sub_f1, 0.85 * vol)
+ref_lap = make_chirp(0.025, lap_f0, lap_f1, 0.35 * vol)
+ref_sub = make_chirp(0.030, sub_f0, sub_f1, 0.7 * vol)
 
 total_s = warmup_s + (2 * pairs) * slot_s + tail_s
 n_total = int(round(total_s * fs))
@@ -2869,12 +2683,14 @@ print(f"{lr:.3f} {sr:.3f}")
         read -r new_lap_off new_sub_off unrep < <(python3 -c '
 import sys
 delta, lap_raw, sub_raw = float(sys.argv[1]), float(sys.argv[2]), float(sys.argv[3])
-unreported = delta - (sub_raw + 5.0 - lap_raw)
+mode = sys.argv[4]
+sub_lv2_ms = 5.0 if mode == "crossover" else lap_raw
+unreported = delta - (sub_raw + sub_lv2_ms - lap_raw)
 if unreported >= 0.0:
     print(f"0.0 {unreported:.1f} {unreported:+.1f}")
 else:
     print(f"{-unreported:.1f} 0.0 {unreported:+.1f}")
-' "$CAL_DELTA_MS" "$lap_raw" "$sub_raw")
+' "$CAL_DELTA_MS" "$lap_raw" "$sub_raw" "$MODE")
 
         LAPTOP_OFFSET_MS="$new_lap_off"
         SUB_OFFSET_MS="$new_sub_off"
@@ -2892,7 +2708,7 @@ else:
             local delay_s
             DELAY_MS="$(python3 -c 'import sys; print(f"{float(sys.argv[1]):.1f}")' "$CAL_DELTA_MS")"
             delay_s="$(ms_to_sec "$DELAY_MS")"
-            pw-cli set-param "$top_id" Props "{ params = [ \"top_delayL:Delay (s)\" $delay_s \"top_delayR:Delay (s)\" $delay_s ] }" >/dev/null
+            pw-cli set-param "$graph_id" Props "{ params = [ \"top_delayW_L:Delay (s)\" $delay_s \"top_delayW_R:Delay (s)\" $delay_s \"top_delayT_L:Delay (s)\" $delay_s \"top_delayT_R:Delay (s)\" $delay_s ] }" >/dev/null
             save_state
             cal_applied=1
             echo "Applied manual laptop delay: ${DELAY_MS} ms (${delay_s}s)"
@@ -2902,7 +2718,7 @@ else:
             add_lap="$(python3 -c 'import sys; print(f"{float(sys.argv[1]) - float(sys.argv[2]):.1f}")' "${LAPTOP_OFFSET_MS:-0.0}" "$CAL_DELTA_MS")"
             DELAY_MS="0.0"
             LAPTOP_OFFSET_MS="$add_lap"
-            pw-cli set-param "$top_id" Props "{ params = [ \"top_delayL:Delay (s)\" 0.000000 \"top_delayR:Delay (s)\" 0.000000 ] }" >/dev/null
+            pw-cli set-param "$graph_id" Props "{ params = [ \"top_delayW_L:Delay (s)\" 0.000000 \"top_delayW_R:Delay (s)\" 0.000000 \"top_delayT_L:Delay (s)\" 0.000000 \"top_delayT_R:Delay (s)\" 0.000000 ] }" >/dev/null
             apply_branch_offsets
             save_state
             cal_applied=1
@@ -2938,9 +2754,9 @@ main() {
             shift
             cmd_gain "$@"
             ;;
-        threshold|thr)
+        sub-eq)
             shift
-            cmd_threshold "$@"
+            cmd_sub_eq "$@"
             ;;
         delay)
             shift
