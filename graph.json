@@ -236,28 +236,28 @@
                 "type": "builtin",
                 "label": "delay",
                 "name": "top_delayW_L",
-                "config": { "max-delay": 1.0, "latency": 0.0 },
+                "config": { "max-delay": 2.0, "latency": 0.0 },
                 "control": { "Delay (s)": 0.0, "Feedback": 0.0, "Feedforward": 0.0 }
             },
             {
                 "type": "builtin",
                 "label": "delay",
                 "name": "top_delayW_R",
-                "config": { "max-delay": 1.0, "latency": 0.0 },
+                "config": { "max-delay": 2.0, "latency": 0.0 },
                 "control": { "Delay (s)": 0.0, "Feedback": 0.0, "Feedforward": 0.0 }
             },
             {
                 "type": "builtin",
                 "label": "delay",
                 "name": "top_delayT_L",
-                "config": { "max-delay": 1.0, "latency": 0.0 },
+                "config": { "max-delay": 2.0, "latency": 0.0 },
                 "control": { "Delay (s)": 0.0, "Feedback": 0.0, "Feedforward": 0.0 }
             },
             {
                 "type": "builtin",
                 "label": "delay",
                 "name": "top_delayT_R",
-                "config": { "max-delay": 1.0, "latency": 0.0 },
+                "config": { "max-delay": 2.0, "latency": 0.0 },
                 "control": { "Delay (s)": 0.0, "Feedback": 0.0, "Feedforward": 0.0 }
             }
         ],

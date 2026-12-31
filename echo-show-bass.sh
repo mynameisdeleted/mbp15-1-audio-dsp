@@ -22,7 +22,13 @@ DEFAULT_FALLBACK_TARGET="bluez_output.7C_D5_66_36_ED_F4.1"
 DEFAULT_LAPTOP_SINK="audio_effect.t2-151-speakers"
 DEFAULT_JACK_ALSA_PATH="hw:Audio,2"
 DEFAULT_MIC_SOURCE="audio_effect.t2-151-mic"
-WP_CLOCK_RULE_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/wireplumber/wireplumber.conf.d/52-t2-alsa-clock-priority.conf"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+WP_CLOCK_RULE_SRC="$SCRIPT_DIR/wireplumber.conf.d/52-t2-alsa-clock-priority.conf"
+WP_CLOCK_RULE_FILE="$CONFIG_HOME/wireplumber/wireplumber.conf.d/52-t2-alsa-clock-priority.conf"
+SPK_SPLIT_SRC="$SCRIPT_DIR/filter-chain.conf.d/50-t2-151-speaker-split.conf"
+SPK_SPLIT_FILE="$CONFIG_HOME/pipewire/filter-chain.conf.d/50-t2-151-speaker-split.conf"
+CONFIG_BACKUP_ROOT="$CONFIG_HOME/t2-audio-dsp-backups"
 
 usage() {
     cat <<'EOF'
@@ -249,14 +255,45 @@ restore_card_profile() {
 }
 
 ensure_alsa_clock_priority() {
-    if [[ -f "$WP_CLOCK_RULE_FILE" ]] \
-        && grep -q 'priority\.driver = 2000' "$WP_CLOCK_RULE_FILE" 2>/dev/null \
-        && grep -q 'monitor\.bluez\.rules' "$WP_CLOCK_RULE_FILE" 2>/dev/null; then
-        return 0
-    fi
+    local pw_changed=0 fc_changed=0 wp_changed=0 backup_dir=""
+    local rel src dst
+    local stale=(
+        "wireplumber/wireplumber.conf.d/52-t2-dsp-fix.conf"
+        "pipewire/pipewire.conf.d/50-t2-151-main-graph.conf"
+        "pipewire/pipewire.conf.d/50-t2-151-speaker-split.conf"
+        "pipewire/filter-chain.conf.d/50-t2-151-main-graph.conf"
+    )
 
-    mkdir -p "$(dirname "$WP_CLOCK_RULE_FILE")"
-    cat >"$WP_CLOCK_RULE_FILE" <<'EOF'
+    for rel in "${stale[@]}"; do
+        src="$CONFIG_HOME/$rel"
+        if [[ -e "$src" ]]; then
+            if [[ -z "$backup_dir" ]]; then
+                backup_dir="$CONFIG_BACKUP_ROOT/removed-$(date +%Y%m%d-%H%M%S)"
+            fi
+            dst="$backup_dir/$rel"
+            mkdir -p "$(dirname "$dst")"
+            cp -a "$src" "$dst"
+            rm -f "$src"
+            echo "Backed up & removed stale config: $src -> $dst"
+            case "$rel" in
+                wireplumber/*)           wp_changed=1 ;;
+                pipewire/filter-chain.*) fc_changed=1 ;;
+                pipewire/*)              pw_changed=1 ;;
+            esac
+        fi
+    done
+
+    if [[ -f "$WP_CLOCK_RULE_SRC" ]]; then
+        if ! cmp -s "$WP_CLOCK_RULE_SRC" "$WP_CLOCK_RULE_FILE" 2>/dev/null; then
+            mkdir -p "$(dirname "$WP_CLOCK_RULE_FILE")"
+            cp "$WP_CLOCK_RULE_SRC" "$WP_CLOCK_RULE_FILE"
+            wp_changed=1
+        fi
+    elif ! ([[ -f "$WP_CLOCK_RULE_FILE" ]] \
+        && grep -q 'priority\.driver = 2000' "$WP_CLOCK_RULE_FILE" 2>/dev/null \
+        && grep -q 'monitor\.bluez\.rules' "$WP_CLOCK_RULE_FILE" 2>/dev/null); then
+        mkdir -p "$(dirname "$WP_CLOCK_RULE_FILE")"
+        cat >"$WP_CLOCK_RULE_FILE" <<'EOF'
 # Keep the hardware ALSA crystal DAC as PipeWire's master clock driver
 # instead of letting Bluetooth A2DP (default priority.driver = 1010) drive
 # the internal speakers and cause adaptive-resampler pitch bend under CPU load.
@@ -290,30 +327,71 @@ monitor.bluez.rules = [
   }
 ]
 EOF
+        wp_changed=1
+    fi
+
+    if [[ -f "$SPK_SPLIT_SRC" ]]; then
+        if ! cmp -s "$SPK_SPLIT_SRC" "$SPK_SPLIT_FILE" 2>/dev/null; then
+            mkdir -p "$(dirname "$SPK_SPLIT_FILE")"
+            cp "$SPK_SPLIT_SRC" "$SPK_SPLIT_FILE"
+            fc_changed=1
+        fi
+    fi
+
+    if [[ "$pw_changed" -eq 0 && "$fc_changed" -eq 0 && "$wp_changed" -eq 0 ]]; then
+        if have pw-dump && have jq && [[ -z "$(find_node_id "spk_split")" ]]; then
+            fc_changed=1
+        else
+            return 0
+        fi
+    fi
 
     if have systemctl; then
-        echo "Installed WirePlumber ALSA clock priority rule ($WP_CLOCK_RULE_FILE); reloading WirePlumber..."
-        systemctl --user reset-failed wireplumber 2>/dev/null || true
-        systemctl --user restart wireplumber
+        if [[ "$pw_changed" -eq 1 ]]; then
+            echo "Restarting PipeWire after removing stale drop-ins..."
+            systemctl --user restart pipewire pipewire-pulse 2>/dev/null || systemctl --user restart pipewire
+            sleep 0.8
+            fc_changed=1
+            wp_changed=1
+        fi
 
-        local i
-        for ((i = 0; i < 60; i++)); do
-            if have pw-dump && have jq && [[ -n "$(find_node_id "$LAPTOP_SINK")" ]]; then
-                break
-            fi
-            sleep 0.1
-        done
-
-        if [[ "${JACK:-0}" -eq 0 ]] && have pw-dump && have jq; then
-            for ((i = 0; i < 30; i++)); do
-                if pw-dump 2>/dev/null | jq -e 'any(.[]; .type == "PipeWire:Interface:Node" and ((.info.props["node.name"] // "") | startswith("bluez_output.")))' >/dev/null 2>&1; then
+        if [[ "$fc_changed" -eq 1 ]]; then
+            echo "Restarting filter-chain to load speaker-split ($SPK_SPLIT_FILE)..."
+            systemctl --user reset-failed filter-chain 2>/dev/null || true
+            systemctl --user restart filter-chain
+            local j
+            for ((j = 0; j < 30; j++)); do
+                if have pw-dump && have jq && [[ -n "$(find_node_id "spk_split")" ]]; then
                     break
                 fi
                 sleep 0.1
             done
         fi
+
+        if [[ "$wp_changed" -eq 1 ]]; then
+            echo "Reloading WirePlumber for branch audio configs ($WP_CLOCK_RULE_FILE)..."
+            systemctl --user reset-failed wireplumber 2>/dev/null || true
+            systemctl --user restart wireplumber
+
+            local i
+            for ((i = 0; i < 60; i++)); do
+                if have pw-dump && have jq && [[ -n "$(find_node_id "$LAPTOP_SINK")" ]]; then
+                    break
+                fi
+                sleep 0.1
+            done
+
+            if [[ "${JACK:-0}" -eq 0 ]] && have pw-dump && have jq; then
+                for ((i = 0; i < 30; i++)); do
+                    if pw-dump 2>/dev/null | jq -e 'any(.[]; .type == "PipeWire:Interface:Node" and ((.info.props["node.name"] // "") | startswith("bluez_output.")))' >/dev/null 2>&1; then
+                        break
+                    fi
+                    sleep 0.1
+                done
+            fi
+        fi
     else
-        echo "Installed WirePlumber ALSA clock priority rule ($WP_CLOCK_RULE_FILE); restart WirePlumber to apply."
+        echo "Updated branch audio configs ($WP_CLOCK_RULE_FILE, $SPK_SPLIT_FILE); restart PipeWire/filter-chain/WirePlumber to apply."
     fi
 }
 
@@ -827,8 +905,16 @@ stop_pipeline() {
     if [[ -f "$PREV_SINK_FILE" ]]; then
         local saved
         saved="$(cat "$PREV_SINK_FILE" 2>/dev/null || true)"
-        if [[ -n "$saved" && "$saved" != "mbp_echo_21" ]]; then
+        if [[ -n "$saved" && "$saved" != "mbp_echo_21" && "$saved" != "alsa_output.hw_Audio_0" && "$saved" != "spk_split" ]]; then
             restore_sink="$saved"
+        fi
+    fi
+
+    if have pw-dump && have jq && have pw-cli; then
+        local lap_id
+        lap_id="$(find_node_id "${LAPTOP_SINK:-$DEFAULT_LAPTOP_SINK}")"
+        if [[ -n "$lap_id" ]]; then
+            pw-cli set-param "$lap_id" Props '{ params = [ "top_delayW_L:Delay (s)" 0.000000 "top_delayW_R:Delay (s)" 0.000000 "top_delayT_L:Delay (s)" 0.000000 "top_delayT_R:Delay (s)" 0.000000 ] }' >/dev/null 2>&1 || true
         fi
     fi
 
@@ -1044,8 +1130,10 @@ if not math.isfinite(db) or db < 0:
         have wpctl    || die "wpctl is required"
         have pw-cli   || die "pw-cli is required"
 
+        ensure_alsa_clock_priority
+
         cur_default="$(get_default_sink_name)"
-        if [[ -n "$cur_default" && "$cur_default" != "mbp_echo_21" ]]; then
+        if [[ -n "$cur_default" && "$cur_default" != "mbp_echo_21" && "$cur_default" != "alsa_output.hw_Audio_0" && "$cur_default" != "spk_split" ]]; then
             printf '%s\n' "$cur_default" >"$PREV_SINK_FILE"
         elif [[ ! -f "$PREV_SINK_FILE" ]]; then
             printf '%s\n' "$LAPTOP_SINK" >"$PREV_SINK_FILE"
@@ -1058,8 +1146,6 @@ if not math.isfinite(db) or db < 0:
                 is_muted=1
             fi
         fi
-
-        ensure_alsa_clock_priority
     fi
 
     if [[ "$JACK" -eq 1 ]]; then
@@ -1258,8 +1344,36 @@ if not math.isfinite(db) or db < 0:
     if [[ "$MODE" == "spillover" ]]; then
         local spk_split_id
         spk_split_id="$(find_node_id "spk_split")"
-        [[ -n "$spk_split_id" ]] || die "spk_split node not found (is the speaker-split drop-in installed?)"
-        link_spillover_tap || die "Failed to link spillover tap (spk_split monitor -> echo_show_sub)"
+        if [[ -z "$spk_split_id" ]]; then
+            kill "$new_pid" 2>/dev/null || true
+            rm -f "$PID_FILE"
+            if [[ "$JACK" -eq 1 ]]; then
+                destroy_jack_node
+                restore_card_profile
+            fi
+            die "spk_split node not found (is the speaker-split drop-in installed?)"
+        fi
+        local spill_ports
+        spill_ports="$(pw-link -o 2>/dev/null || true)"
+        if ! grep -qx "effect_output.t2-151-speakers:output_SL" <<<"$spill_ports" \
+            || ! grep -qx "effect_output.t2-151-speakers:output_SR" <<<"$spill_ports"; then
+            kill "$new_pid" 2>/dev/null || true
+            rm -f "$PID_FILE"
+            if [[ "$JACK" -eq 1 ]]; then
+                destroy_jack_node
+                restore_card_profile
+            fi
+            die "Main DSP graph does not expose output_SL/output_SR (run './apply.sh' to install the 6-channel jack-subwoofer-v2 graph.json)"
+        fi
+        if ! link_spillover_tap; then
+            kill "$new_pid" 2>/dev/null || true
+            rm -f "$PID_FILE"
+            if [[ "$JACK" -eq 1 ]]; then
+                destroy_jack_node
+                restore_card_profile
+            fi
+            die "Failed to link spillover tap (effect_output.t2-151-speakers:output_SL/SR -> echo_show_sub)"
+        fi
     fi
 
     if [[ "$AUTO_SYNC" -eq 1 ]]; then
@@ -1267,6 +1381,28 @@ if not math.isfinite(db) or db < 0:
         sleep 0.3
     else
         apply_branch_offsets
+        local init_lap_id init_delay_ms init_delay_s clamped
+        init_lap_id="$(find_node_id "$LAPTOP_SINK")"
+        if [[ -n "$init_lap_id" ]]; then
+            read -r init_delay_ms init_delay_s clamped < <(python3 -c '
+import sys
+d = float(sys.argv[1])
+if d > 2000.0:
+    print(f"2000.0 2.000000 1")
+elif d < 0.0:
+    print(f"0.0 0.000000 1")
+else:
+    print(f"{d:.1f} {d/1000.0:.6f} 0")
+' "$DELAY_MS")
+            if [[ "$clamped" -eq 1 ]]; then
+                echo "warn: clamping top_delayW/T from ${DELAY_MS} ms to ${init_delay_ms} ms (graph.json max-delay=2.0s)" >&2
+            fi
+            if [[ "$init_delay_s" != "0.000000" ]]; then
+                pw-cli set-param "$init_lap_id" Props "{ params = [ \"top_delayW_L:Delay (s)\" $init_delay_s \"top_delayW_R:Delay (s)\" $init_delay_s \"top_delayT_L:Delay (s)\" $init_delay_s \"top_delayT_R:Delay (s)\" $init_delay_s ] }" >/dev/null || true
+            else
+                pw-cli set-param "$init_lap_id" Props "{ params = [ \"top_delayW_L:Delay (s)\" 0.000000 \"top_delayW_R:Delay (s)\" 0.000000 \"top_delayT_L:Delay (s)\" 0.000000 \"top_delayT_R:Delay (s)\" 0.000000 ] }" >/dev/null 2>&1 || true
+            fi
+        fi
     fi
 
     local laptop_id echo_id
@@ -1424,6 +1560,7 @@ cmd_delay() {
         die "Auto-sync loop is actively managing delay. Use '$0 offset-sub <ms>' or '$0 offset-laptop <ms>' to trim sync while preserving A/V lip-sync, or restart with --no-auto-sync for manual delay."
     fi
     local max_ms="${MAX_DELAY_MS:-10000}"
+    max_ms="$(python3 -c 'import sys; print(f"{min(float(sys.argv[1]), 2000.0):.0f}")' "$max_ms")"
     if ! python3 -c '
 import math, sys
 d = float(sys.argv[1])
@@ -1431,7 +1568,7 @@ m = float(sys.argv[2])
 if not math.isfinite(d) or d < 0 or d > m:
     sys.exit(1)
 ' "$1" "$max_ms"; then
-        die "Delay '$1' ms is out of range (0..${max_ms} ms for current buffer). Restart with: $0 on --delay $1"
+        die "Delay '$1' ms is out of range (0..${max_ms} ms for graph.json max-delay=2.0s)."
     fi
     DELAY_MS="$1"
 
@@ -1641,7 +1778,7 @@ while running:
                     lap_total = lap_raw + top_lv2_ms + lap_off
                     sub_total = sub_raw + sub_lv2_ms + sub_off
                     diff = sub_total - lap_total
-                    target_top = max(0.0, min(max_delay_ms, diff))
+                    target_top = max(0.0, min(max_delay_ms, 2000.0, diff))
                     target_sub = max(0.0, min(max_delay_ms, -diff))
                     top_proc_samples = int(round((lap_off + target_top) / 1000.0 * rate))
                     sub_proc_samples = sub_lim_samples + int(round(target_sub / 1000.0 * rate))
